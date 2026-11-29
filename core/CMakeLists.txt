@@ -5,12 +5,66 @@
 # builds, and the capabilities it reports at runtime shrink when a backend is
 # absent.  That keeps the tree compilable on a bare toolchain.
 
-add_library(mp3_core STATIC
+set(MP3_CORE_SOURCES
     src/core.cpp
     src/audio_format.cpp
     src/decoder.cpp
     src/audio_output.cpp
+    src/metadata.cpp
+    src/gain.cpp
+    src/play_queue.cpp
+    src/play_queue_store.cpp
+    src/playlist.cpp
+    src/text_normalize.cpp
+    src/pinyin_data.cpp
+    src/fs_util.cpp
+    src/sha256.cpp
+    src/fingerprint.cpp
+    src/library.cpp
+    src/backend/ffmpeg/ffmpeg_decoder.cpp
+    src/backend/taglib/taglib_metadata.cpp
+    src/player.cpp
 )
+
+# utf8proc -- Unicode normalization (NFC/NFKC) and case folding.
+#
+# Vendored as source under third_party/, not linked from the system: the MSYS2
+# package would add a DLL to ship, and ICU (the alternative) is 30 MB.  Only
+# utf8proc.c is compiled; it includes utf8proc_data.c itself.
+#
+# It is its own target rather than another file in mp3_core because it is C, and
+# mp3_core carries C++-only warning flags (-Wold-style-cast and friends) that GCC
+# rejects on C translation units.
+set(MP3_UTF8PROC_DIR ${PROJECT_SOURCE_DIR}/third_party/utf8proc)
+if(EXISTS ${MP3_UTF8PROC_DIR}/utf8proc.c)
+    add_library(mp3_utf8proc STATIC ${MP3_UTF8PROC_DIR}/utf8proc.c)
+    target_include_directories(mp3_utf8proc PUBLIC ${MP3_UTF8PROC_DIR})
+    # UTF8PROC_STATIC stops the header from declaring the API
+    # __declspec(dllimport) on Windows.  PUBLIC because text_normalize.cpp
+    # includes the header and must see the same declarations.
+    target_compile_definitions(mp3_utf8proc PUBLIC UTF8PROC_STATIC)
+    set(MP3_HAVE_UTF8PROC ON)
+endif()
+
+# miniaudio -- audio device I/O (WASAPI on Windows, AAudio/OpenSL on Android).
+#
+# Vendored as a single header under third_party/, so it is not "found", it is
+# either checked in or not.  When it is absent the library still builds and
+# create_audio_output() reports NotSupported for the real backends.
+set(MP3_MINIAUDIO_DIR ${PROJECT_SOURCE_DIR}/third_party/miniaudio)
+option(MP3_ENABLE_MINIAUDIO "Build the miniaudio audio output backend" ON)
+
+if(MP3_ENABLE_MINIAUDIO AND EXISTS ${MP3_MINIAUDIO_DIR}/miniaudio.h)
+    list(APPEND MP3_CORE_SOURCES
+        src/backend/miniaudio/ma_output.cpp
+        src/backend/miniaudio/ma_impl.cpp)
+    set(MP3_HAVE_MINIAUDIO ON)
+elseif(MP3_ENABLE_MINIAUDIO)
+    message(STATUS "MusicPlayer3: third_party/miniaudio/miniaudio.h missing -- "
+                   "audio output falls back to the null backend")
+endif()
+
+add_library(mp3_core STATIC ${MP3_CORE_SOURCES})
 
 add_library(MusicPlayer3::core ALIAS mp3_core)
 
@@ -18,7 +72,33 @@ target_include_directories(mp3_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/miniaudio
+        ${MP3_UTF8PROC_DIR}
 )
+
+# miniaudio goes in as a SYSTEM include: it is third party code that would
+# otherwise flood our build with its own -Wold-style-cast warnings, and we are
+# not going to patch a vendored header to satisfy our lint.
+if(MP3_HAVE_MINIAUDIO)
+    target_include_directories(mp3_core SYSTEM PRIVATE ${MP3_MINIAUDIO_DIR})
+
+    # A SYSTEM include silences most diagnostics from the header, but not the
+    # ones GCC emits after inlining it into our translation unit:
+    # ma_IMMDeviceEnumerator_Release() dereferences a COM vtable and GCC reports
+    # a "potential null pointer dereference" that cannot actually happen
+    # (miniaudio checks the pointer before every call site).  Scoped to the one
+    # file that compiles the implementation, so our own code keeps the check.
+    set_source_files_properties(src/backend/miniaudio/ma_impl.cpp
+        PROPERTIES COMPILE_OPTIONS "-Wno-null-dereference")
+endif()
+
+if(MP3_HAVE_UTF8PROC)
+    # utf8proc is an implementation detail of text_normalize.cpp, not part of
+    # the public API, so the link is PRIVATE: nothing downstream has to know
+    # that Unicode normalization lives in a vendored C library.
+    target_link_libraries(mp3_core PRIVATE mp3_utf8proc)
+endif()
 
 target_compile_features(mp3_core PUBLIC cxx_std_20)
 target_compile_options(mp3_core PRIVATE ${MP3_WARNING_FLAGS})
@@ -37,9 +117,12 @@ target_compile_definitions(mp3_core
 # requirements as they arrive.
 
 if(WIN32)
-    target_link_libraries(mp3_core PRIVATE ole32 uuid)
+    # ole32/uuid: COM for WASAPI.  winmm: miniaudio's multimedia timers.
+    # ksuser: the kernel streaming user mode library, which the WASAPI backend
+    # links against for device format probing (undocumented but required).
+    target_link_libraries(mp3_core PRIVATE ole32 uuid winmm ksuser)
 elseif(ANDROID)
-    target_link_libraries(mp3_core PRIVATE log android)
+    target_link_libraries(mp3_core PRIVATE log android OpenSLES)
 elseif(APPLE)
     target_link_libraries(mp3_core PRIVATE "-framework CoreAudio")
 endif()
@@ -47,33 +130,91 @@ endif()
 find_package(Threads REQUIRED)
 target_link_libraries(mp3_core PUBLIC Threads::Threads)
 
+if(MP3_HAVE_MINIAUDIO)
+    target_compile_definitions(mp3_core PUBLIC MP3_HAVE_MINIAUDIO=1)
+    message(STATUS "MusicPlayer3: miniaudio backend enabled (${MP3_MINIAUDIO_DIR})")
+endif()
+
 # --- Optional backends -----------------------------------------------------
 #
 # Each block sets MP3_HAVE_<X> so source files can switch between the real
 # implementation and the "not compiled in" path.
 
-# FFmpeg -- decoding.  Looked up via pkg-config, which is how MSYS2, vcpkg,
-# conan and every Linux distribution expose it.
+# FFmpeg -- decoding.  Two ways to find it, and they are mutually exclusive:
+#
+#   MP3_FFMPEG_ROOT=<prefix>  An explicit FFmpeg install.  The release build
+#                             points this at third_party/ffmpeg-audio/win64,
+#                             the self-built audio-only FFmpeg (2.7 MB of DLLs
+#                             instead of 25 MB).  Expects <prefix>/include and
+#                             <prefix>/lib.
+#   pkg-config                Whatever the system has -- MSYS2, vcpkg, conan and
+#                             every Linux distribution expose it this way.
+#
+# The two builds must never be mixed inside one process: both export the same
+# symbols, and the loader would pick whichever DLL it finds first.  Setting
+# MP3_FFMPEG_ROOT skips pkg-config entirely, which is what keeps them apart.
+set(MP3_FFMPEG_ROOT "" CACHE PATH
+    "Prefix of an FFmpeg install to use instead of pkg-config (audio-only build)")
+
+# pkg-config is also what finds TagLib and SQLite below, so it is looked up
+# unconditionally -- not only on the FFmpeg branch that uses it.
 find_package(PkgConfig QUIET)
-if(PkgConfig_FOUND)
-    pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET
-        libavformat libavcodec libavutil libswresample)
-    if(FFMPEG_FOUND)
-        target_link_libraries(mp3_core PRIVATE PkgConfig::FFMPEG)
-        target_compile_definitions(mp3_core PRIVATE MP3_HAVE_FFMPEG=1)
-        message(STATUS "MusicPlayer3: FFmpeg backend enabled (${FFMPEG_VERSION})")
+
+if(MP3_FFMPEG_ROOT)
+    set(MP3_FFMPEG_INCLUDE_DIR "${MP3_FFMPEG_ROOT}/include")
+    set(MP3_FFMPEG_LIB_DIR "${MP3_FFMPEG_ROOT}/lib")
+
+    # The major versions are part of the file names (avcodec-63.dll and so on),
+    # so they are found rather than hardcoded -- a future major bump must not
+    # silently pick up a stale library from the other build.
+    find_library(MP3_AVFORMAT_LIB NAMES avformat
+        PATHS "${MP3_FFMPEG_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+    find_library(MP3_AVCODEC_LIB NAMES avcodec
+        PATHS "${MP3_FFMPEG_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+    find_library(MP3_AVUTIL_LIB NAMES avutil
+        PATHS "${MP3_FFMPEG_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+    find_library(MP3_SWRESAMPLE_LIB NAMES swresample
+        PATHS "${MP3_FFMPEG_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+
+    if(NOT EXISTS "${MP3_FFMPEG_INCLUDE_DIR}/libavcodec/avcodec.h")
+        message(FATAL_ERROR
+            "MP3_FFMPEG_ROOT=${MP3_FFMPEG_ROOT} has no headers at "
+            "${MP3_FFMPEG_INCLUDE_DIR}/libavcodec/avcodec.h")
+    endif()
+
+    add_library(mp3_ffmpeg INTERFACE)
+    target_include_directories(mp3_ffmpeg INTERFACE "${MP3_FFMPEG_INCLUDE_DIR}")
+    target_link_libraries(mp3_ffmpeg INTERFACE
+        "${MP3_AVFORMAT_LIB}" "${MP3_AVCODEC_LIB}"
+        "${MP3_AVUTIL_LIB}" "${MP3_SWRESAMPLE_LIB}")
+
+    target_link_libraries(mp3_core PRIVATE mp3_ffmpeg)
+    target_compile_definitions(mp3_core PUBLIC MP3_HAVE_FFMPEG=1)
+    set(MP3_FFMPEG_FOUND ON)
+    message(STATUS "MusicPlayer3: FFmpeg backend from MP3_FFMPEG_ROOT=${MP3_FFMPEG_ROOT}")
+else()
+    if(PkgConfig_FOUND)
+        pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET
+            libavformat libavcodec libavutil libswresample)
+        if(FFMPEG_FOUND)
+            target_link_libraries(mp3_core PRIVATE PkgConfig::FFMPEG)
+            target_compile_definitions(mp3_core PUBLIC MP3_HAVE_FFMPEG=1)
+            set(MP3_FFMPEG_FOUND ON)
+            message(STATUS "MusicPlayer3: FFmpeg backend enabled (${FFMPEG_VERSION})")
+        endif()
     endif()
 endif()
-if(NOT FFMPEG_FOUND)
+if(NOT MP3_FFMPEG_FOUND)
     message(STATUS "MusicPlayer3: FFmpeg not found -- decoder reports NotSupported")
 endif()
 
-# TagLib -- metadata and cover art.
+# TagLib -- metadata and cover art.  Compiling without it is fine: read_metadata()
+# reports NotSupported and the UI falls back to showing the file name.
 if(PkgConfig_FOUND)
     pkg_check_modules(TAGLIB QUIET IMPORTED_TARGET taglib)
     if(TAGLIB_FOUND)
         target_link_libraries(mp3_core PRIVATE PkgConfig::TAGLIB)
-        target_compile_definitions(mp3_core PRIVATE MP3_HAVE_TAGLIB=1)
+        target_compile_definitions(mp3_core PUBLIC MP3_HAVE_TAGLIB=1)
         message(STATUS "MusicPlayer3: TagLib enabled (${TAGLIB_VERSION})")
     endif()
 endif()
@@ -83,7 +224,7 @@ if(PkgConfig_FOUND)
     pkg_check_modules(SQLITE3 QUIET IMPORTED_TARGET sqlite3)
     if(SQLITE3_FOUND)
         target_link_libraries(mp3_core PRIVATE PkgConfig::SQLITE3)
-        target_compile_definitions(mp3_core PRIVATE MP3_HAVE_SQLITE3=1)
+        target_compile_definitions(mp3_core PUBLIC MP3_HAVE_SQLITE3=1)
         message(STATUS "MusicPlayer3: SQLite enabled (${SQLITE3_VERSION})")
     endif()
 endif()

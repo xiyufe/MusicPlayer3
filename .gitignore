@@ -1,5 +1,6 @@
 # ---- Build output ----
 build/
+build-*/
 out/
 install/
 cmake-build-*/
@@ -67,3 +68,26 @@ Desktop.ini
 .probe/
 scratch/
 tmp/
+
+# ---- Test scratch ----
+# The test binaries write fixtures into the build tree, but a few older runs
+# (and any manual run from the source directory) leave these here.
+queue_test_data/
+playlist_test_data/
+library_test_data/
+pv_data/
+
+# ---- Local sample music ----
+# The metadata and decoder tests read real files from here when they exist and
+# skip themselves when they do not.  They are commercial recordings: 31 MB of
+# copyrighted audio does not belong in a GPL source repository, and a clone
+# without them still passes the whole suite.
+test_music/
+
+# ---- Vendored prebuilt FFmpeg (audio-only build) ----
+# These are build inputs, not build output: both the MP3_FFMPEG_ROOT path and the
+# pkg-config path need the headers and import libraries to compile, so a clone
+# without them cannot be built.  The rules above would drop the DLLs and the
+# MinGW import libraries, so re-include them explicitly.
+!third_party/ffmpeg-audio/win64/bin/*.dll
+!third_party/ffmpeg-audio/win64/lib/*.dll.a

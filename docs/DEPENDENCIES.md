@@ -44,10 +44,10 @@
 | **miniaudio** | 公有领域 或 MIT-0（二选一） | 音频设备封装 | 单头文件、零构建成本、后端覆盖 WASAPI（含独占）与 AAudio/OpenSL | PortAudio（老牌但构建麻烦、Android 支持弱）；自己写 WASAPI + AAudio（两套平台代码几百行，收益为零） |
 | **TagLib** | LGPL-2.1 或 MPL-2.0（双许可） | 读写元数据与封面 | 标签格式支持最全（ID3v1/v2、APE、Vorbis Comment、MP4、ASF），**且能写**——我们要做编辑标签 | 只用 FFmpeg 的 metadata（读可以，写不行，且它把标签当通用字典不是领域模型） |
 | **SQLite** | 公有领域 | 曲库 | 唯一合理选择：单文件、零运维、事务可靠、跨平台一致 | 自己写存储（自杀）；LMDB（无 SQL，统计查询要手写） |
-| **utf8proc** | MIT | NFC/NFKC 归一化、大小写折叠 | `name_norm`（DATA_MODEL §3.1）需要 NFKC + 全量 Unicode 大小写折叠。**Unicode 大小写映射表有两千多个条目且随 Unicode 版本变**——自己维护是纯负债 | 自写映射表（版本跟进是大坑）；ICU（正确但约 30 MB，见 §4） |
+| **utf8proc**（2.12.0，源码 vendor 进 `third_party/utf8proc/`，静态编进 core） | MIT | NFC/NFKC 归一化、大小写折叠 | `name_norm`（DATA_MODEL §3.1）需要 NFKC + 全量 Unicode 大小写折叠。**Unicode 大小写映射表有两千多个条目且随 Unicode 版本变**——自己维护是纯负债 | 自写映射表（版本跟进是大坑）；ICU（正确但约 30 MB，见 §4） |
 | **uchardet** | MPL-1.1 / GPL-2.0+ / LGPL-2.1+（三选一，取 LGPL） | `.lrc` 编码探测 | `.lrc` 没有统一编码（DATA_MODEL §2.12），必须猜。它是 Mozilla 通用编码探测器的 C 移植，是这件事的既定答案 | 自己写 GB18030/Shift-JIS 判别（准确率会差很多）；ICU（体积）；iconv（只能转换，不能探测） |
 | **nlohmann/json** | MIT | 智能播放列表 `smart_query`、设置、同步载荷 | 头部单文件、API 自然、错误信息可读。我们解析的是几百字节的小 JSON，性能不是问题 | rapidjson（快但 API 啰嗦）；simdjson（为 GB/s 设计，我们不需要）；自写 JSON 解析器（解析器是最不该自己写的东西之一） |
-| **小体积 SHA-256** | 公有领域 / MIT | 曲目指纹（DATA_MODEL §4） | 只需要一个函数，不需要整条密码学栈 | OpenSSL（为一个哈希拖进 3 MB 与一堆历史包袱）；libsodium（同样太重） |
+| **小体积 SHA-256** | 自写（FIPS 180-4，约 150 行） | 曲目指纹（DATA_MODEL §4） | 只需要一个函数，不需要整条密码学栈；写成 `core/src/sha256.cpp` 而不是引入库，是因为曲库必须能在**没有 FFmpeg**的构建里工作（`av_sha_*` 在 avutil 里，拉进来就是 25 MB） | OpenSSL（为一个哈希拖进 3 MB 与一堆历史包袱）；libsodium（同样太重）；用 avutil 的 `av_sha_*`（把曲库绑死在 FFmpeg 上） |
 
 > **FFmpeg 为什么不选"现成封装"：** Android 上一度最流行的 FFmpeg-kit 已于 2025-01-06 正式退役、二进制于 2025 年 4 月从公共仓库下架。这恰好证明**解码层不能依赖第三方封装**——封装会死，FFmpeg 本身不会。所以直接用自己的构建，只加一层薄薄的 C++ 包装。
 
@@ -111,31 +111,91 @@
 | --- | --- | --- |
 | Android APK（发布签名） | ≤ 20 MB | Kotlin + Compose 原生约 12–18 MB（Compose 运行时基础开销 1–2 MB） |
 | Android 装完占用 | ≤ 40 MB | — |
-| Windows 安装包 | ≤ 40 MB | Qt 动态链接 + 精简 FFmpeg 约 30 MB |
+| Windows 安装包 | ≤ 40 MB | Qt 动态链接 + 精简 FFmpeg 约 30 MB（FFmpeg 部分实测 2.07 MB） |
 | Windows 装完占用 | ≤ 90 MB | — |
 
 **FFmpeg 必须自编译成音频专用版。** 这是整份文档里对体积影响最大的一条：
 
 | 构建方式 | 体积 |
 | --- | --- |
-| MSYS2 发行版完整 FFmpeg | 开发包约 120 MB，DLL 总计约 134 MB（含全部编码器/视频/滤镜/网络） |
+| MSYS2 发行版完整 FFmpeg（9.1） | `avcodec` 21.4 MB + `avformat` 3.1 MB + `avutil` 1.3 MB + `swresample` 0.19 MB = **25.98 MB** |
 | 完整构建（社区实测） | 134.4 MB |
 | 基础构建 | 20.5 MB |
-| **`--disable-everything --enable-small` + 只开音频解码** | **2–3 MB** |
+| **本项目的音频专用构建（实测）** | **2.07 MB**（4 个 DLL，见下表） |
 
-我们的配置大致是：
+实测的四个 DLL（`third_party/ffmpeg-audio/win64/bin/`）：
+
+| 文件 | 音频专用版 | MSYS2 完整版 |
+| --- | --- | --- |
+| `avcodec-63.dll` | 827,392 B | 21,433,835 B |
+| `avformat-63.dll` | 551,936 B | 3,098,076 B |
+| `avutil-61.dll` | 539,648 B | 1,305,845 B |
+| `swresample-7.dll` | 75,264 B | 189,010 B |
+| 合计 | **2,067,548 B** | 26,026,766 B |
+
+减少约 92%。运行期额外只依赖 `libwinpthread-1.dll`（73,308 B，随包携带）；`KERNEL32`、`bcrypt`、UCRT 的 `api-ms-win-crt-*` 是 Windows 10+ 自带。
+
+实际使用的配置（FFmpeg 9.1，与 MSYS2 发行版同一 major 版本）：
 
 ```text
---disable-everything --disable-gpl --disable-network --disable-autodetect
---disable-encoders --disable-video --disable-devices --disable-doc
---disable-ffplay --disable-ffprobe --enable-small
---enable-decoder=<音频解码器白名单>
---enable-demuxer=<容器白名单>
+--target-os=mingw32 --arch=x86_64 --enable-shared --disable-static
+--disable-everything --disable-autodetect --disable-programs --disable-doc
+--disable-network --disable-avdevice --disable-avfilter --disable-swscale
+--disable-debug --disable-x86asm --enable-small --enable-swresample
 --enable-protocol=file
---enable-swresample
+--enable-demuxer=mp3,flac,ogg,mov,aac,wav,aiff,ape,wv,asf,dsf,matroska,caf,w64,tta
+--enable-decoder=mp3float,flac,vorbis,opus,aac,alac,ape,wavpack,wmav1,wmav2,wmapro,wmalossless,tta,dsd_lsbf,dsd_lsbf_planar,dsd_msbf,dsd_msbf_planar,pcm_*
+--enable-parser=mpegaudio,flac,aac,vorbis,opus
 ```
 
-开哪些解码器由「支持的扩展名」反推（`core/src/decoder.cpp` 的 21 项）。**每加一个格式要重新算一次体积账**，这是有意的摩擦。
+`--disable-x86asm` 省掉对 nasm/yasm 的依赖，代价是有损格式的解码结果与完整版在 ULP 级不同（约 -120 dB 以下，不可闻）。无损与整数格式（FLAC、ALAC、WAV、AIFF、WavPack、TTA）与完整版**逐位一致**，已实测 12 种容器。
+
+开哪些解码器由「支持的扩展名」反推（`core/src/decoder.cpp` 的 20 项）。**每加一个格式要重新算一次体积账**，这是有意的摩擦。
+
+### 6.1 两条查找路径
+
+CMake 支持两种方式找到 FFmpeg，**构建时二选一，不能同进程混用**（符号冲突、全局状态冲突）。两者都是链接同一组 4 个库，区别只在怎么定位它们，以及谁负责把 DLL 送到能跑的位置。
+
+**路径 A：`-DMP3_FFMPEG_ROOT=<prefix>`（发布构建用）**
+
+`core/CMakeLists.txt` 直接从 `<prefix>/lib` 找 `avformat` / `avcodec` / `avutil` / `swresample` 四个 import lib，从 `<prefix>/include` 取头文件，并检查 `<prefix>/include/libavcodec/avcodec.h` 存在（否则报 `FATAL_ERROR`，不静默降级成"没有解码器"）。根 `CMakeLists.txt` 再加一个 `mp3_ffmpeg_runtime` 目标，把 `<prefix>/bin/*.dll` 拷进 `${CMAKE_BINARY_DIR}/bin`。
+
+选它的理由，就是 pkg-config 路缺的两件事：
+
+1. **版本校验**。文件名 `avcodec-63.dll` 里的 `63` 是 major，`MP3_FFMPEG_ROOT` 分支把它写进链接路径，装错 major 会在配置阶段就失败。pkg-config 路拿不到这个信息（见下）。
+2. **DLL 自动就位**。所有产物都落在 `${CMAKE_BINARY_DIR}/bin`，DLL 不在那里就只能靠 PATH 里的 MSYS2 版本 —— 而 PATH 里那个是另一套构建，混用正是要避免的。
+
+**路径 B：pkg-config（备选，也是不设变量时的默认）**
+
+`core/CMakeLists.txt` 用 `find_package(PkgConfig QUIET)` + `pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET libavformat libavcodec libavutil libswresample)`。pkg-config 读 `.pc` 文件，从中拿 `-I` / `-L` / `-l` 与版本号。
+
+**pkg-config 是什么**：一个"库的自述文件"查询工具。每个库安装时带一个 `<name>.pc` 文本文件，写明自己的版本、头文件目录、库目录、链接参数、依赖的其他库。构建系统不去猜库装在哪，而是问 pkg-config，由它按安装时的记录回答。`.pc` 里通常写成相对 `prefix` 变量的形式：
+
+```text
+prefix=/ucrt64
+libdir=${prefix}/lib
+includedir=${prefix}/include
+Version: 63.16.100
+Requires.private: libavcodec >= 63.24.100, libswresample >= 7.6.100, libavutil >= 61.19.100
+Libs: -L${libdir} -lavformat
+Cflags: -I${includedir}
+```
+
+**自带 `.pc` 也能用，但依赖 `--define-prefix`**：`third_party/ffmpeg-audio/win64/lib/pkgconfig/*.pc` 里的 `prefix` 写死为编译时的安装前缀（`D:/Existent/DSH_TOOL/ffmpeg-audio-9.1`），那个目录在仓库里不存在。Windows 版 pkg-config **默认开启 `--define-prefix`**，会按 `.pc` 文件自身所在位置反推 `prefix`，于是 `prefix` 被重算成 `third_party/ffmpeg-audio/win64`，路径正确。显式传 `--dont-define-prefix` 才会拿到失效路径。实测：
+
+```bash
+PKG_CONFIG_PATH="<repo>/third_party/ffmpeg-audio/win64/lib/pkgconfig" \
+  cmake -S . -B build-pctest        # 配置、编译、ctest 9/9 全过
+```
+
+**pkg-config 路的两个缺口**，这是它只当备选的原因：
+
+1. **拿不到 major 版本号**。`pkg_check_modules` 填的 `FFMPEG_VERSION` 在当前 MSYS2 的 `.pc` 上是空的，CMake 侧无法做 major 对齐检查。装错 major 会在链接或运行时才炸。
+2. **不拷 DLL**。`build-pctest/bin` 里一个 FFmpeg DLL 都没有，跑测试与应用全靠 PATH 里那一套。
+
+用 pkg-config 时，DLL 得自己保证在 PATH 上或手动拷过去。
+
+**两条路都验证过**：`ctest` 均为 9/9。major 版本必须与开发期一致（当前 9.x）。
 
 **Windows 端 Qt 用动态链接而不是静态链接：** 静态链接 Qt 需要自己构建整套 Qt（数小时），且会让 GPL 合规更绕（静态链入 GPL 的 Qt）。动态链接的代价是发布时是一棵 DLL 树而不是单个 exe，用安装包或 `windeployqt` + 压缩解决。
 

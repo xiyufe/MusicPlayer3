@@ -4,7 +4,10 @@ project(MusicPlayer3
     VERSION 0.1.0
     DESCRIPTION "Open source music player for Windows and Android"
     HOMEPAGE_URL "https://github.com/xiyufe/MusicPlayer3"
-    LANGUAGES CXX)
+    # C is only here for the vendored utf8proc source; everything we write is
+    # C++20.  Without it CMake silently skips .c files and the link fails with
+    # undefined utf8proc_* symbols.
+    LANGUAGES C CXX)
 
 # ---------------------------------------------------------------------------
 # Global settings
@@ -26,6 +29,7 @@ endif()
 
 option(MP3_BUILD_TESTS "Build the core unit tests" ON)
 option(MP3_ENABLE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+option(MP3_BUILD_WINDOWS_APP "Build the Qt Quick desktop front end" ON)
 
 # ---------------------------------------------------------------------------
 # Compiler warnings
@@ -54,7 +58,42 @@ endif()
 
 add_subdirectory(core)
 
+# The desktop front end is optional: the core and its tests must be buildable on
+# a machine without Qt, which is also how the Android front end will consume it.
+if(MP3_BUILD_WINDOWS_APP)
+    find_package(Qt6 6.5 COMPONENTS Quick QuickControls2 QUIET)
+    if(Qt6_FOUND)
+        add_subdirectory(apps/windows)
+    else()
+        message(STATUS "Qt6 Quick not found -- the Windows front end is not being built")
+    endif()
+endif()
+
 if(MP3_BUILD_TESTS)
     enable_testing()
     add_subdirectory(core/tests)
+endif()
+
+# ---------------------------------------------------------------------------
+# Runtime DLLs for an explicit FFmpeg build
+#
+# Everything lands in ${CMAKE_BINARY_DIR}/bin, so the DLLs have to be there too
+# or the executables only run when MSYS2's bin directory happens to be on PATH.
+# Only done for MP3_FFMPEG_ROOT: a pkg-config FFmpeg is the system's own and is
+# expected to be found through PATH.
+# ---------------------------------------------------------------------------
+
+if(MP3_FFMPEG_ROOT)
+    set(MP3_FFMPEG_RUNTIME_DLLS "")
+    file(GLOB MP3_FFMPEG_RUNTIME_DLLS "${MP3_FFMPEG_ROOT}/bin/*.dll")
+    if(NOT MP3_FFMPEG_RUNTIME_DLLS)
+        message(FATAL_ERROR
+            "MP3_FFMPEG_ROOT=${MP3_FFMPEG_ROOT} has no DLLs in ${MP3_FFMPEG_ROOT}/bin")
+    endif()
+
+    add_custom_target(mp3_ffmpeg_runtime ALL
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${MP3_FFMPEG_RUNTIME_DLLS} "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+        COMMENT "Copying FFmpeg runtime DLLs to ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 endif()

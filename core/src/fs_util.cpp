@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 xiyufe
+
+#include "fs_util.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+#if defined(_WIN32)
+#    include <windows.h>
+
+#    include <cstdlib>
+#else
+#    include <sys/stat.h>
+#endif
+
+namespace mp3::detail {
+namespace {
+
+#if defined(_WIN32)
+
+/// UTF-8 to UTF-16.  Same conversion as taglib_metadata.cpp; duplicated rather
+/// than shared because that one lives in a backend directory that is not
+/// compiled when TagLib is absent, while this file always is.
+std::wstring utf8_to_wide(const std::string& utf8)
+{
+    if (utf8.empty()) return {};
+    const int size = MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
+                                         static_cast<int>(utf8.size()), nullptr, 0);
+    if (size <= 0) return {};
+    std::wstring wide(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                        wide.data(), size);
+    return wide;
+}
+
+#endif
+
+}  // namespace
+
+std::FILE* open_utf8_file(const std::string& utf8_path, const char* mode)
+{
+#if defined(_WIN32)
+    const std::wstring wide_path = utf8_to_wide(utf8_path);
+    if (wide_path.empty()) return nullptr;
+    const std::wstring wide_mode(mode, mode + std::char_traits<char>::length(mode));
+    return _wfopen(wide_path.c_str(), wide_mode.c_str());
+#else
+    return std::fopen(utf8_path.c_str(), mode);
+#endif
+}
+
+void close_file(std::FILE* file) noexcept
+{
+    if (file != nullptr) std::fclose(file);
+}
+
+std::int64_t file_size_of(std::FILE* file)
+{
+    if (file == nullptr) return -1;
+#if defined(_WIN32)
+    // 64-bit seek: an audio file over 2 GB is unusual but a long FLAC or a
+    // video-container audio track can get there, and a 32-bit ftell would
+    // silently report a wrong size (which then goes into the database).
+    if (_fseeki64(file, 0, SEEK_END) != 0) return -1;
+    const __int64 size = _ftelli64(file);
+#else
+    if (std::fseek(file, 0, SEEK_END) != 0) return -1;
+    const long size = std::ftell(file);
+#endif
+    if (size < 0) return -1;
+    return static_cast<std::int64_t>(size);
+}
+
+bool read_at(std::FILE* file, std::int64_t offset, void* buffer, std::size_t size)
+{
+    if (file == nullptr || buffer == nullptr) return false;
+    if (offset < 0) return false;
+#if defined(_WIN32)
+    // Not std::_fseeki64: the CRT declares it at global scope only.
+    if (_fseeki64(file, offset, SEEK_SET) != 0) return false;
+#else
+    if (std::fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0) return false;
+#endif
+    return std::fread(buffer, 1, size, file) == size;
+}
+
+FileStat file_stat(const std::string& utf8_path)
+{
+    FileStat out;
+#if defined(_WIN32)
+    const std::wstring wide_path = utf8_to_wide(utf8_path);
+    if (wide_path.empty()) return out;
+
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (GetFileAttributesExW(wide_path.c_str(), GetFileExInfoStandard, &data) == 0) {
+        return out;
+    }
+    if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return out;
+
+    const ULARGE_INTEGER size{{data.nFileSizeLow, data.nFileSizeHigh}};
+    out.size = static_cast<std::int64_t>(size.QuadPart);
+
+    // FILETIME counts 100 ns ticks since 1601-01-01; 11644473600 seconds
+    // separate that from the Unix epoch.
+    const ULARGE_INTEGER ticks{{data.ftLastWriteTime.dwLowDateTime,
+                                data.ftLastWriteTime.dwHighDateTime}};
+    const std::int64_t ticks_since_1601 = static_cast<std::int64_t>(ticks.QuadPart);
+    out.mtime_ms = ticks_since_1601 / 10000 - 11644473600000LL;
+#else
+    struct stat info {};
+    if (stat(utf8_path.c_str(), &info) != 0) return out;
+    if (!S_ISREG(info.st_mode)) return out;
+
+    out.size = static_cast<std::int64_t>(info.st_size);
+    out.mtime_ms = static_cast<std::int64_t>(info.st_mtim.tv_sec) * 1000
+                   + static_cast<std::int64_t>(info.st_mtim.tv_nsec) / 1000000;
+#endif
+    out.valid = true;
+    return out;
+}
+
+}  // namespace mp3::detail

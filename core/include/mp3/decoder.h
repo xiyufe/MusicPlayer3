@@ -109,10 +109,14 @@ protected:
 /// Options for creating a decoder.
 struct DecoderOptions {
     /// Format the caller wants out of read().  The decoder inserts a
-    /// conversion stage when the file's native format differs.  Leave
-    /// `sample_format` as F32 and set `sample_rate` to 0 to request the
-    /// file's native rate with float samples -- the pipeline's default.
-    AudioFormat output_format{};
+    /// conversion stage when the file's native format differs.
+    ///
+    /// The default asks for the file's own layout with float samples: a
+    /// `sample_rate` of 0 means "keep the file's rate" and
+    /// `ChannelLayout::Unknown` means "keep the file's channel count".  That
+    /// is the pipeline's default because resampling here and again in the
+    /// device is a needless second generation of conversion.
+    AudioFormat output_format{0, ChannelLayout::Unknown, SampleFormat::F32};
 
     /// Maximum frames per read() call.  0 means "decoder's choice".
     int max_frames_per_read = 0;

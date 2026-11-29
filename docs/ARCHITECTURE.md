@@ -4,7 +4,7 @@ MusicPlayer3 的分层、线程模型与各项取舍的理由。
 
 ## 1. 分层
 
-两端共用一份 Core，UI 层各用各的原生技术栈（理由见 §9）。
+两端共用一份 Core，UI 层各用各的原生技术栈。
 
 ```text
 ┌───────────────────────────┐   ┌───────────────────────────┐
@@ -112,6 +112,7 @@ struct Status {
 | miniaudio（单头文件，vendor 进仓库） | 设备封装 | — |
 | TagLib | 元数据与封面 | 元数据为空，仍可播放 |
 | SQLite | 媒体库 | 库功能不可用，仍可播放文件 |
+| utf8proc（vendor 进仓库，C） | NFC/NFKC/casefold 归一化 | 派生键退化为原样字符串，不影响播放 |
 | Qt 6 Quick | Windows 端 UI | App 层不构建 |
 
 可选项的完整清单（含许可证与"为什么是它"）在 [DEPENDENCIES.md](DEPENDENCIES.md)。
@@ -149,16 +150,6 @@ struct Status {
 
 ## 9. 两端各用各的 UI 框架
 
-**结论：UI 层分成两套技术栈——Windows 用 Qt 6 Quick + QML，Android 用 Kotlin + Jetpack Compose。Core 层一份共用，一行不改。** 三层分层的骨架保留，变的是 UI 层的实现数量和 App 层要写两份。
-
-### 为什么可以分开，以及当初那个决定为什么值钱
-
-Core 层是纯 C++20 静态库，零 Qt 依赖、零平台假设。它只知道两件事：怎么把文件变成 PCM（`Decoder`），怎么把 PCM 交给设备（`AudioOutput`）。这两个接口在 Windows 和 Android 上的实现不同，但**契约相同**——`OutputMode` 三档的语义（`Shared`/`Exclusive`/`BitPerfect`）两端一致，只是 Android 上 `BitPerfect` 大概率协商失败并返回错误。
-
-这就是为什么换掉 Android 的 UI 框架不需要动引擎：UI 框架从来没被 Core 看见过。当初"Core 不许 `#include` Qt"不是洁癖，它换来的是**今天这个选择是免费可逆的**——将来若再改主意，只重写 App + UI，引擎与数据层保值。
-
-### 分成两套的代价，说清楚
-
 | | Windows | Android |
 | --- | --- | --- |
 | UI 技术栈 | Qt 6 Quick（QML + C++ 绑定） | Kotlin + Compose + Material 3 |
@@ -174,13 +165,6 @@ Core 层是纯 C++20 静态库，零 Qt 依赖、零平台假设。它只知道�
 - **功能边界两端一致**：不允许出现"这个功能只有 Android 有"。允许平台特有交互（如 Windows 的右键菜单），但不允许功能缺失。
 - **Core 的能力只暴露一次**：JNI 桥和 QML 绑定都是对同一组 Core 接口的包装，不因为"Android 好写"就多开一个 Core 入口。
 
-### 为什么这样分反而更省
-
-因为**两端各自最贵的东西不一样**，而分开后各拿各的：
-
-- **Android 最贵的是媒体生态**（前台服务、MediaSession、锁屏、蓝牙、耳机拔出、车机）。用 Media3 的 `SimpleBasePlayer` 转发到我们的 C++ 引擎，这些几乎白送；用 Qt 则全部要自己写 Java 层，且 Qt 在 Android 的媒体集成并不比自己写省。
-- **Windows 最贵的是桌面集成**（高 DPI、多显示器、窗口拖放、任务栏、媒体键、输入法）。Qt 把这些做完了。
-- **体积**：Android 原生 12–18 MB，Qt for Android 最小包 27 MB、装完约 100 MB。见 [DEPENDENCIES.md](DEPENDENCIES.md) §6。
 
 ### 明确不变的
 
@@ -188,13 +172,6 @@ Core 层是纯 C++20 静态库，零 Qt 依赖、零平台假设。它只知道�
 - 数据模型（DATA_MODEL）里所有表两端共用；曲库本就不同步（DATA_MODEL §0.1），不存在"手机库和电脑库打架"。
 - 同步协议、播放统计口径、`work_key` 聚合规则，全部与平台无关。
 
-### 一个必须承认的风险
-
-**一个人维护两套 UI 是项目烂尾的经典姿势。** 缓解手段只有三条，缺一条这个决定就站不住：
-
-1. Core 与数据层绝对不写两份（这是底线，也是唯一真正不可妥协的）。
-2. 设计规格集中一份，避免"两套 UI 各自演化"。
-3. **Windows 端晚一点做、但功能上不残**——它不是"能跑就行"的副产物，只是排期在后。
 
 ### 视觉规格：统一设计语言，两端同一份（已定案）
 
@@ -203,17 +180,15 @@ Core 层是纯 C++20 静态库，零 Qt 依赖、零平台假设。它只知道�
 **① 统一设计语言（方案 A）：两端是同一个 App，不是两个各自像本地应用的软件。**
 
 - Android 用 Material 3（`androidx.compose.material3`，官方参考实现），Windows 用 Qt Quick 的 Material 风格**向同一份规格对齐**，而不是改用 Fluent。
-- 理由：同一个产品、同一批用户、同一套数据，且只有一个人维护——两套设计规格迟早分叉，而分叉后的返工比一开始就统一贵得多。
-- 代价：Windows 用户会觉得"这不像 Windows 程序"。**这是有意接受的取舍**，因为"看起来是同一个产品"对我们更重要。
-- **为什么不走"Windows 用 Fluent"这条路**（这是当时真正对比过的方案，记下来免得以后又想改）：Qt 6.8 起确实有官方的 FluentWinUI3 风格（`import QtQuick.Controls.FluentWinUI3`，跟 WinUI 3 与系统主题色走），但它**至今仍在开发中且明确列了未支持的控件**——`Dial`、`Drawer`、`HorizontalHeaderView`、`SplitView`、`StackView`、`SwipeDelegate`、`SwipeView`、`TreeViewDelegate`、`Tumbler`、`VerticalHeaderView`，遇到这些会回落到 Fusion 风格（见 [Qt 文档](https://doc.qt.io/qt-6/qtquickcontrols-fluentwinui3.html)）。而播放器**必然**要用 `StackView`（页面栈）和 `SplitView`（导航 + 内容分栏）——正好都在名单里。结果不会是"一个 WinUI3 风格的应用"，而是"一半 WinUI3 一半 Fusion"的拼接界面，比统一 Material 更难看也更难调。**B 省下的是"设计规格写两份"的活，换回来的是"跟一个不完整的 Qt 风格搏斗"的活。**
-- 唯一允许的平台差异：**交互惯例**（Windows 右键菜单、Android 长按菜单）与**窗口形态**（桌面可多列/常驻侧栏，手机必须单列+底部导航）。视觉语言（配色、圆角、间距、字号、动效时长）必须一致。
+- **为什么不走"Windows 用 Fluent"这条路**（这是当时真正对比过的方案，记下来免得以后又想改）：Qt 6.8 起确实有官方的 FluentWinUI3 风格（`import QtQuick.Controls.FluentWinUI3`，跟 WinUI 3 与系统主题色走），但它**至今仍在开发中且明确列了未支持的控件**——`Dial`、`Drawer`、`HorizontalHeaderView`、`SplitView`、`StackView`、`SwipeDelegate`、`SwipeView`、`TreeViewDelegate`、`Tumbler`、`VerticalHeaderView`，遇到这些会回落到 Fusion 风格（见 [Qt 文档](https://doc.qt.io/qt-6/qtquickcontrols-fluentwinui3.html)）。而播放器**必然**要用 `StackView`（页面栈）和 `SplitView`（导航 + 内容分栏）——正好都在名单里。
+- 允许的平台差异：**交互惯例**（Windows 右键菜单、Android 长按菜单）与**窗口形态**（桌面可多列/常驻侧栏，手机必须单列+底部导航）。视觉语言（配色、圆角、间距、字号、动效时长）必须一致。
 
-**①-b 两条对 Windows 的明确让步**（把"统一"的边界划清楚，避免以后为每个控件争论一次）：
+**①-b 两条对 Windows 的明确让步**：
 
 1. **Windows 用 Material 的 Dense 变体**（`QT_QUICK_CONTROLS_MATERIAL_VARIANT=Dense`）。Qt 官方明确建议桌面平台用 Dense，控件与字体都更小（见 [Material Style 文档](https://doc.qt.io/qt-6/qtquickcontrols-material.html)）。这不破坏统一性——**同一套设计语言，密度按输入设备调**：手机是手指（48dp 触摸目标），桌面是鼠标（32dp 级）。
-2. **Windows 的标题栏与窗口边框走原生**（Windows 11 的 Mica / 自定义标题栏），**不纳入"视觉规格必须一致"的范围**。理由是这一块属于"操作系统容器"而不是"应用内视觉"——它由系统绘制、跟随系统主题，强行统一反而更怪。两边本来也都要自己写（Qt 没有免费的 Mica 标题栏）。
+2. **Windows 的标题栏与窗口边框走原生**（Windows 11 的 Mica / 自定义标题栏），**不纳入"视觉规格必须一致"的范围**。
+3. **Windows 的字体引擎用 FreeType，不用 Qt 默认的 DirectWrite**。这是渲染后端而不是视觉规格：两套引擎在同一份界面上产出的截图无可辨差异，但 DirectWrite 在遇到缺字形时会扫描并注册整个字体目录，实测一个 `U+266F` 就 +18 MB 私有工作集。理由与切回开关见 [TODOLIST.md](TODOLIST.md) T-B26。Android 没有这个选择，走系统字体栈。
 
-补上这两条之后，A 与 B 在 Windows 上的实际差距只剩"控件是圆角矩形还是 WinUI 的胶囊形"——为这一个差异维护两份设计规格，不值。
 
 **② 导航：手机用底部导航栏，桌面用左侧常驻侧栏。**
 
@@ -231,4 +206,4 @@ Core 层是纯 C++20 静态库，零 Qt 依赖、零平台假设。它只知道�
 
 - **Android 15 起对 targetSdk 35 的应用强制 edge-to-edge**（内容延伸到状态栏与手势条之下），SafeArea 不是可选项，必须从一开始按"沉浸式 + 安全区避让"设计。这是平台要求，不是风格选择。
 - **设计规格集中一份**（配色表、间距刻度、字号阶梯、圆角阶、动效曲线与时长），两端只做"翻译"不做"发挥"。这是"两套 UI 不分叉"的唯一保障。
-- 由于两端视觉要一致，**Windows 端不允许为了"更像原生"而偏离规格**——想偏离就得先改规格，而改规格意味着两端一起改。**唯一例外是上面两条让步**：密度用 Dense 变体、标题栏与窗口边框走原生。
+- 由于两端视觉要一致，**Windows 端不允许为了"更像原生"而偏离规格**——想偏离就得先改规格，而改规格意味着两端一起改。**唯一例外是上面三条让步**：密度用 Dense 变体、标题栏与窗口边框走原生、字体引擎用 FreeType。

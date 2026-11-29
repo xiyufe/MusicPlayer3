@@ -3,11 +3,15 @@
 //
 // Audio output backend dispatch.
 //
-// Only the Null backend is implemented at this stage.  It is not a stub: it
-// renders at wall-clock speed on its own thread, honours the render callback
-// contract, and reports underruns.  That makes the whole pipeline (decoder ->
-// mixer -> DSP -> output) runnable and testable before WASAPI or AAudio exist,
-// including on a CI machine with no sound card.
+// Two backends live here: a real device backend built on miniaudio (WASAPI on
+// Windows, AAudio/OpenSL on Android) and the Null backend.  The latter is not a
+// stub: it renders at wall-clock speed on its own thread, honours the render
+// callback contract, and reports underruns.  That makes the whole pipeline
+// (decoder -> mixer -> DSP -> output) runnable and testable with no sound card.
+//
+// miniaudio is optional at compile time.  Without it, create_audio_output()
+// still returns a working object for Null/Auto and reports NotSupported for the
+// named device backends.
 
 #include "mp3/audio_output.h"
 
@@ -15,9 +19,14 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#if defined(MP3_HAVE_MINIAUDIO) && MP3_HAVE_MINIAUDIO
+#include "backend/miniaudio/ma_output.h"
+#endif
 
 namespace mp3 {
 
@@ -58,6 +67,11 @@ public:
         if (!format.valid()) {
             return make_error(ErrorCode::InvalidArgument,
                               "invalid audio format requested");
+        }
+        if (is_planar(format.sample_format)) {
+            return make_error(ErrorCode::InvalidArgument,
+                              "planar formats cannot be handed to a device; "
+                              "interleave before calling open()");
         }
         if (is_open_) {
             return make_error(ErrorCode::InvalidState, "device already open");
@@ -130,8 +144,12 @@ public:
 
     Status flush() override
     {
-        // Nothing is queued anywhere: the callback renders straight into a
-        // throwaway buffer at wall-clock pace.
+        // Same precondition as start(): flushing a device that was never opened
+        // is a caller mistake, not a no-op.  Nothing is ever queued here, so an
+        // open device has nothing to drop and the call trivially succeeds.
+        if (!is_open_) {
+            return make_error(ErrorCode::InvalidState, "flush() before open()");
+        }
         return Status::success();
     }
 
@@ -212,18 +230,27 @@ std::unique_ptr<AudioOutput> create_audio_output(OutputBackend backend,
             return std::make_unique<NullOutput>();
 
         case OutputBackend::Auto:
-            // TODO(platform): try WASAPI on Windows, AAudio then OpenSL on
-            // Android, and fall back to null so the app still starts.
-            status = make_error(ErrorCode::NotSupported,
-                                "no real audio backend is compiled in yet");
-            return nullptr;
+#if MP3_HAVE_MINIAUDIO
+            // Let miniaudio pick the first backend that works on this platform:
+            // WASAPI on Windows, AAudio then OpenSL ES on Android.
+            return detail::create_miniaudio_output(OutputBackend::Auto, status);
+#else
+            // Nothing real is compiled in; fall back to the wall clock backend
+            // so the app still starts and the rest of the pipeline is testable.
+            status = Status::success();
+            return std::make_unique<NullOutput>();
+#endif
 
         case OutputBackend::Wasapi:
         case OutputBackend::AAudio:
         case OutputBackend::OpenSL:
+#if MP3_HAVE_MINIAUDIO
+            return detail::create_miniaudio_output(backend, status);
+#else
             status = make_error(ErrorCode::NotSupported,
                                 "this backend is not compiled in yet");
             return nullptr;
+#endif
     }
 
     status = make_error(ErrorCode::InvalidArgument, "unknown output backend");

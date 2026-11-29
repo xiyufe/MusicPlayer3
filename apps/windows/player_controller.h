@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 xiyufe
+//
+// PlayerController: the one object QML sees.  It owns mp3::Player, exposes
+// state as bindable properties, and does the polling that turns the core's
+// pull-based model into Qt's notify-based one.
+//
+// The rule followed throughout: the core is polled from the GUI thread at a
+// fixed low rate (20 Hz) and never called from the render callback.  Position
+// updates are therefore at most 50 ms stale, which is invisible on a slider but
+// keeps the real-time thread free of Qt.
+
+#ifndef MP3_PLAYER_CONTROLLER_H_
+#define MP3_PLAYER_CONTROLLER_H_
+
+#include <QAbstractItemModel>
+#include <QObject>
+#include <QString>
+#include <QStringList>
+#include <QTimer>
+#include <QUrl>
+#include <QVariantList>
+
+#include <memory>
+
+#include "mp3/metadata.h"
+#include "mp3/play_queue.h"
+#include "mp3/play_queue_store.h"
+#include "mp3/player.h"
+#include "queue_model.h"
+
+namespace mp3 {
+
+class CoverProvider;
+
+class PlayerController : public QObject {
+    Q_OBJECT
+
+    Q_PROPERTY(bool open READ isOpen NOTIFY stateChanged)
+    Q_PROPERTY(bool playing READ isPlaying NOTIFY stateChanged)
+    Q_PROPERTY(QString title READ title NOTIFY fileChanged)
+    Q_PROPERTY(QString artist READ artist NOTIFY fileChanged)
+    Q_PROPERTY(QString album READ album NOTIFY fileChanged)
+    Q_PROPERTY(QString path READ path NOTIFY fileChanged)
+    /// Bumped whenever the cover changes, so QML can force the image provider to
+    /// be re-read without comparing bytes.
+    // coverRevision changes whenever a new cover (or none) has been loaded;
+    // QML appends it to the image URL so the provider is re-read.  hasCover
+    // exists so QML can skip the request entirely for files without artwork
+    // -- asking for a missing image makes Qt log a provider failure on every
+    // frame the URL is re-evaluated, which is pure noise for a normal case.
+    Q_PROPERTY(int coverRevision READ coverRevision NOTIFY coverChanged)
+    Q_PROPERTY(bool hasCover READ hasCover NOTIFY coverChanged)
+    Q_PROPERTY(double position READ position NOTIFY positionChanged)
+    Q_PROPERTY(double duration READ duration NOTIFY durationChanged)
+    Q_PROPERTY(QString formatText READ formatText NOTIFY fileChanged)
+    Q_PROPERTY(QString errorText READ errorText NOTIFY errorTextChanged)
+    /// 0.0 .. 1.0, linear amplitude.  Persisted, so the next launch starts at the
+    /// level the user left it at.
+    Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY volumeChanged)
+    /// 0 = off, 1 = all, 2 = one.  Kept as an int rather than an enum because QML
+    /// is happiest with plain numbers and the values are stable on purpose.
+    Q_PROPERTY(int repeatMode READ repeatMode WRITE setRepeatMode NOTIFY playModeChanged)
+    Q_PROPERTY(bool shuffle READ shuffle WRITE setShuffle NOTIFY playModeChanged)
+    /// Number of tracks in the folder that was opened, and which one is playing.
+    /// Both are here so the UI can show "3 / 12" without scanning anything.
+    Q_PROPERTY(int queueSize READ queueSize NOTIFY queueChanged)
+    Q_PROPERTY(int queueIndex READ queueIndex NOTIFY queueChanged)
+    /// The queue as a list for the sidebar.  Not owned by QML; the model lives
+    /// here because the controller is the only thing allowed to reorder it.
+    Q_PROPERTY(QObject* queueModel READ queueModel CONSTANT)
+
+public:
+    explicit PlayerController(QObject* parent = nullptr);
+    ~PlayerController() override;
+
+    [[nodiscard]] bool isOpen() const;
+    [[nodiscard]] bool isPlaying() const;
+    [[nodiscard]] QString title() const;
+    [[nodiscard]] QString artist() const;
+    [[nodiscard]] QString album() const;
+    [[nodiscard]] QString path() const;
+    [[nodiscard]] int coverRevision() const;
+    [[nodiscard]] bool hasCover() const;
+    [[nodiscard]] double position() const;
+    [[nodiscard]] double duration() const;
+    [[nodiscard]] QString formatText() const;
+    [[nodiscard]] QString errorText() const;
+    [[nodiscard]] double volume() const;
+    [[nodiscard]] int repeatMode() const;
+    [[nodiscard]] bool shuffle() const;
+    [[nodiscard]] int queueSize() const;
+    [[nodiscard]] int queueIndex() const;
+    [[nodiscard]] QObject* queueModel();
+
+    /// Open and start playing.  Used by the file picker and by drag and drop.
+    /// The image provider that serves the currently open track's cover.  Set
+    /// once from main() before the QML engine loads; null means "no cover
+    /// support", which is how the controller stays usable in tests.
+    void setCoverProvider(CoverProvider* provider);
+
+    Q_INVOKABLE bool openFile(const QUrl& url);
+    /// Play `paths[index]` with `paths` as the whole queue.
+    ///
+    /// openFile() lets the folder be the queue, which is right for a file
+    /// manager double-click but wrong when the user picked a row from a
+    /// playlist: next/previous must follow the playlist they are looking at, not
+    /// sweep up the rest of the directory.  `index` out of range is rejected
+    /// rather than clamped, because it means the caller's list went stale.
+    Q_INVOKABLE bool playWithQueue(const QStringList& paths, int index);
+    Q_INVOKABLE void togglePlayPause();
+    Q_INVOKABLE void seekTo(double seconds);
+    Q_INVOKABLE void clearError();
+    Q_INVOKABLE void setVolume(double volume);
+    Q_INVOKABLE void setRepeatMode(int mode);
+    Q_INVOKABLE void setShuffle(bool enabled);
+    /// Skip forward / back within the folder that was opened.  Both are no-ops
+    /// when there is nothing to move to, which is the honest behaviour: the
+    /// buttons do nothing rather than wrapping somewhere unrelated.
+    Q_INVOKABLE void nextTrack();
+    Q_INVOKABLE void previousTrack();
+    /// Cycle off -> all -> one -> off, which is what a single button can express.
+    Q_INVOKABLE void cycleRepeat();
+    Q_INVOKABLE void toggleShuffle();
+
+    /// Play `url` right after the current track, without disturbing the rest of
+    /// the queue.  This is the "play next" of every player: the entry is a
+    /// one-shot and disappears once it has been played.
+    Q_INVOKABLE bool playNextUrl(const QUrl& url);
+    /// Append `urls` to the end of the queue.  A directory expands to its
+    /// playable files the same way adding to a playlist does.
+    Q_INVOKABLE bool appendUrls(const QVariantList& urls);
+    /// Play queue row `row` (the sidebar list) and make it current.
+    Q_INVOKABLE bool playQueueRow(int row);
+    /// Drop row `row` from the queue.  Removing the playing entry stops playback
+    /// and leaves nothing current, because carrying on from a row that no longer
+    /// exists would be inventing an answer.
+    Q_INVOKABLE void removeQueueEntry(int row);
+    Q_INVOKABLE void clearQueue();
+
+    /// Entries of the queue at `rows` (sidebar row numbers), each as a map with
+    /// keys `path`, `title`, `artist`, `durationMs`.  Exists so the playlist
+    /// panel can copy queue rows into a playlist without reaching into the
+    /// queue's storage: the queue owns its entries, and a second reader of
+    /// play_queue would be a second source of truth for what is queued.
+    Q_INVOKABLE QVariantList queueEntries(const QVariantList& rows) const;
+
+signals:
+    void stateChanged();
+    void fileChanged();
+    void coverChanged();
+    void positionChanged();
+    void durationChanged();
+    void errorTextChanged();
+    void volumeChanged();
+    void playModeChanged();
+    void queueChanged();
+
+private slots:
+    void poll();
+
+private:
+    void setError(const QString& text);
+    /// Read tags for `local` and push them into the exposed properties.
+    void loadMetadata(const QString& local);
+    /// Fill the queue with the playable siblings of `local`, and point the queue
+    /// at `local` itself.
+    void loadQueue(const QString& local);
+    /// Open `index` from the queue and start playing.  Shared by openFile(),
+    /// nextTrack(), and the end-of-track handler so all three agree.
+    bool playQueueIndex(int index);
+    /// Rebuild queue_model_ from queue_ and tell QML the size/index changed.
+    /// Called after every structural change, including an entry being consumed.
+    void refreshQueue();
+    /// Write the queue to the database.  Failure is not fatal: the in-memory
+    /// queue keeps working, and the user loses at most the memory of it.
+    void saveQueue();
+    /// Read the queue back from the database at startup.  Deliberately does not
+    /// check that the files still exist -- see queue_model.h.
+    void loadQueueFromStore();
+    /// The open queue store, or null when it failed to open.
+    ///
+    /// Entry construction asks the store to resolve a path into a library row; with
+    /// no store there is no library either, so the caller gets an entry with no
+    /// tags rather than an error.  A missing database costs tags, not playback.
+    mp3::PlayQueueStore* queue_store_ptr();
+    void saveSettings() const;
+    void loadSettings();
+
+    mp3::Player player_;
+    mp3::PlayQueue queue_;
+    mp3::PlayQueueStore queue_store_;
+    QueueListModel queue_model_;
+    QString queue_db_path_;
+    /// Set once the store is open.  When it is not (no SQLite, or the file cannot
+    /// be created) the queue still works, it just does not survive a restart.
+    bool queue_store_ready_ = false;
+    CoverProvider* cover_provider_ = nullptr;
+    QTimer poll_timer_;
+    QString title_;
+    /// Path whose tags are currently in title_/artist_/album_.  Kept so the cover
+    /// can be re-read once the image provider shows up (the queue restore in the
+    /// constructor runs before it exists).
+    QString metadata_path_;
+    QString artist_;
+    QString album_;
+    QString format_text_;
+    int cover_revision_ = 0;
+    bool has_cover_ = false;
+    QString error_text_;
+    double last_position_ = -1.0;
+    double last_duration_ = -1.0;
+    bool last_playing_ = false;
+    /// True between "a track started" and "we handled its end", so the end of a
+    /// track is auto-advanced exactly once rather than on every poll tick.
+    bool awaiting_advance_ = false;
+};
+
+}  // namespace mp3
+
+#endif  // MP3_PLAYER_CONTROLLER_H_

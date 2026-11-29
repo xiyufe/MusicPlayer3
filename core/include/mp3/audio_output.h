@@ -137,10 +137,18 @@ public:
 
     /// Discard everything currently queued in the device buffer.
     /// Used when seeking so stale audio is not heard.
+    ///
+    /// Requires an open device: flushing something that was never opened is a
+    /// caller mistake, not a no-op.  Safe to call while stopped (nothing is
+    /// queued then).  Some backends can only approximate this -- frames already
+    /// handed to the driver may play out -- and are documented to restart the
+    /// stream instead.
     virtual Status flush() = 0;
 
-    /// The format the device actually accepted (may differ from the request
-    /// only in `Shared` mode, where the OS may impose its own mix format).
+    /// The format the device actually accepted.  In `Shared` and `BitPerfect`
+    /// modes this equals the requested format exactly (open() would have
+    /// failed otherwise); only `Exclusive` may report something else, because
+    /// there we accept the device's own mix format instead of converting.
     [[nodiscard]] virtual const AudioFormat& format() const noexcept = 0;
 
     /// Buffer size the backend chose, in frames.  Lower means less latency but
@@ -151,7 +159,28 @@ public:
 
     /// Set once after construction; invoked on device hot-plug or when the
     /// device is taken away by another application.
+    ///
+    /// The callback runs on a platform thread (a COM worker on Windows, the
+    /// audio thread on Android).  It must be cheap, must not block, and must
+    /// not call back into this object: restarting or closing a device from
+    /// there is forbidden by every backend we target.  Raise a flag and let the
+    /// owner act on it from its own thread.
     virtual void set_device_changed_callback(std::function<void()> callback) = 0;
+
+    /// Whether this backend can tell us about device changes at all.
+    ///
+    /// Windows/WASAPI: true, through the endpoint notification API.  Android:
+    /// true once AudioDeviceCallback is wired up.  Null backend and any backend
+    /// that has no notification mechanism: false, and the owner then has to
+    /// discover the loss some other way (a failed start() is the only one left).
+    ///
+    /// Exposed because "the callback never fired" has two very different
+    /// causes -- nothing happened, or nothing is listening -- and they are
+    /// indistinguishable from the outside.
+    [[nodiscard]] virtual bool can_detect_device_changes() const noexcept
+    {
+        return false;
+    }
 
 protected:
     AudioOutput() = default;

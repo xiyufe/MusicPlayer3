@@ -20,6 +20,8 @@
 
 **编号：** 每项有 `T-xx` 编号。你讨论时直接说编号，不用重新描述一遍。
 
+**开工前先读 [COLLABORATION.md](COLLABORATION.md)：** 里面是用户定的长效规则、判定"这是错误"的三条判据、已犯错误的清单（十二条）、由此定下的五条做法。
+
 **为什么把「设计已定」单独标出来：** 「想清楚了」和「能跑了」是两件事，混在一起会让人误以为进度比实际快。📐 表示方案定了、不动工；`- [x]` 表示真的跑起来了。
 
 ---
@@ -29,16 +31,26 @@
 | 区域 | 已完成 | 设计已定 | 未开始 | 合计 |
 | --- | --- | --- | --- | --- |
 | A 仓库骨架 | 6 | 0 | 0 | 6 |
-| B 播放与解码 | 0 | 5 | 12 | 17 |
-| C 曲库 | 0 | 8 | 4 | 12 |
+| B 播放内核 | 20 | 2 | 6 | 28 |
+| C 曲库 | 1 | 8 | 7 | 16 |
 | D 播放历史与统计 | 0 | 9 | 2 | 11 |
 | E 同步与备份 | 0 | 10 | 4 | 14 |
 | F 智能播放列表（推后到 v0.5+） | 0 | 5 | 3 | 8 |
 | G 歌词 | 0 | 5 | 1 | 6 |
-| H UI 与体验 | 4 | 3 | 9 | 16 |
-| **合计** | **10** | **45** | **35** | **90** |
+| H UI 与体验 | 5 | 2 | 9 | 16 |
+| **合计** | **32** | **41** | **32** | **105** |
 
-> 真正能跑的只有 A 区（仓库骨架）和 B 区的 Null 输出后端。大部分条目标 📐 表示方案已经确定到可以直接动手，但一行代码都还没写——**别把 📐 当成进度**。H 区那 4 条打勾的是**技术选型与规格定案**（选定了技术栈和视觉规格，不是写完了界面）。
+> **v0.1「最小可听」已经能跑了**（2026-11-26）：打开一个音频文件，Windows 上能听到声音，能暂停、能拖进度条 seek，全程零 underrun。技术栈是 g++ 16.2 + MSYS2 Qt 6.12 + FFmpeg 9.1 + miniaudio 0.11.26，`ctest` 九个测试套件全绿。
+>
+> **v0.2 进行中**：元数据（T-B07）、音量（T-B20）、播放队列与上一首/下一首/随机/循环（T-B21）、记忆上次状态（T-B11）都已完成。界面现在是封面 + 标题 + 艺术家 · 专辑，底栏有完整的走带控件和音量滑块，窗口大小与位置下次启动会恢复。播放列表（T-B23，SQLite 存储 + 侧栏面板，增删/拖拽排序/双击播放）也已完成。播放队列现在会跨重启保留（T-B25）：侧栏改成「播放列表 / 播放队列」两页签，队列条目缺失文件时变灰不播，右键可以「下一首播放」与「添加到播放队列」。加歌现在从队列页或播放列表页多选右键「添加到播放列表」，按路径判重、跳过几条会明确报数（T-B23）。还剩曲库封面缩略图缓存。FFmpeg 已换成自编译的音频专用版（T-H15，2.07 MB），`ctest` 9/9。
+>
+> **2026-11-27 修掉一个"音频被吃掉"的严重缺陷**（见 T-B22）：环形缓冲的部分写入把没塞进去的帧直接丢掉，10 秒的文件 6.2 秒就播完、并伴随 30 ms 周期的破音。现已补上一个回归测试 `core.playback`，专门量"墙钟时间 vs 内容长度"。
+>
+> **2026-11-27 拔耳机不再卡死**（见 T-B24）：改监听 WASAPI 端点广播（`IMMNotificationClient`），默认设备一变就重建输出流并回到原位置。原来的心跳方案已删除——它只能发现"帧数不动"，发现不了"设备换了但流还活着"。
+>
+> **2026-11-28 修掉两个内存问题**（见 T-B26）：①字体引擎换成 FreeType。DirectWrite 下某个控件遇到它字体里没有的字形（♯、∀、罗马数字、emoji）会扫描并注册整个字体目录，**一个字符 +18 MB、+400 句柄**，与队列行数无关；FreeType 下该开销消失，对照截图无差异。留了 `ui/font_engine` 设置键作为切回 DirectWrite 的逃生口（设置界面见 T-B27）。②队列 20000 行时加载失败：`ORDER BY position` 无索引会建 SQLite 临时排序文件，临时目录不可用时整条查询失败并报误导性的 `unable to open database file`，已加索引。
+>
+> 但**别把打勾理解成产品完成**：打勾的是 A 区骨架、B 区的播放管线与最小界面。曲库、播放历史、同步、歌词、智能列表这五块（C–G）**一行代码都没有**，只有数据模型。C–G 的 📐 仍然只表示"方案确定到可以动手"。H 区那 4 条打勾的是**技术选型与规格定案**（选定了技术栈和视觉规格，不是写完了界面）。
 
 ---
 
@@ -60,7 +72,7 @@
   手写断言，无第三方框架。它抓到一个真实缺陷：`close()` 后 `format()` 返回默认构造值，没法判定关闭状态 → 补了 `is_open()`。
 
 - [x] **T-A06 CMake 脚本**
-  顶层 + core + tests。**注意：本机没有 cmake，只做了语法配平检查，从未真实 configure 过。** 首次真机构建时要预留调试时间。
+  顶层 + core + tests + `apps/windows`。2026-11-26 首次真实 configure 通过，探测到 miniaudio / FFmpeg / TagLib（2.3.2）/ SQLite（3.54.1），`cmake --build` 全绿、零警告。前端用 `MP3_BUILD_WINDOWS_APP` 开关包起来，找不到 Qt6 时只跳过前端、core 与测试照常构建。
 
 ---
 
@@ -68,38 +80,67 @@
 
 项目主线的核心。**全部功能都建立在"能正常听歌"之上。**
 
-- [ ] 📐 **T-B01 解码器接口**
-  `Decoder::open/read/seek`，单线程契约、无内部锁。
+- [x] **T-B01 解码器接口**
+  `Decoder::open/read/seek`，单线程契约、无内部锁。三种后端共用同一份头文件，FFmpeg 类型一个都没漏进 `<mp3/decoder.h>`。
 
-- [ ] 📐 **T-B02 音频输出接口**
+- [x] **T-B02 音频输出接口**
   `RenderCallback` 契约写死在注释里：实时线程、禁分配/锁/阻塞/日志/异常、必须恰好填满 `frame_count`。违反契约表现为爆音或死锁，事后极难查，所以契约必须写在头文件里而不是 wiki 里。
 
-- [ ] 📐 **T-B03 时基方案：设备即时钟**
+- [x] **T-B03 时基方案：设备即时钟**
   在设备回调里拉帧，解码慢表现为 underrun 而不是双时钟漂移。交叉淡化和 gapless 都依赖这一点。
 
-- [ ] **T-B04 FFmpeg 解码后端**
-  依赖：FFmpeg 开发库（未安装）。
+- [x] **T-B04 FFmpeg 解码后端**
+  `core/src/backend/ffmpeg/ffmpeg_decoder.cpp`。**六个真实格式的解码结果与 ffmpeg 自己的解码器逐位一致**（mp3/aac/vorbis/flac，含 22.05k→48k 与 96k→48k 重采样、单声道上混，`max_abs_diff=0.00000000`）。
+  三个踩过并修掉的坑：①MP3 首帧 pts=1105（编码器延迟），用 pts 推位置会让进度条一开始就跳，改为按解码帧数累加；②`AV_CHANNEL_ORDER_UNSPEC` 曾把普通立体声判成不支持，只能排除 ambisonic；③重采样器尾部不冲洗会每首少几毫秒（2.000 s 只出 95983/96000 帧），补 `drain_resampler()` 后精确 96000。
 
-- [ ] **T-B05 WASAPI 输出后端（共享模式）**
-  Windows 第一版够用。独占模式留到 v0.5。**独占不等于位精确**，两者是两个档（见 T-B15）。
+- [x] **T-B05 音频输出后端（miniaudio）**
+  `core/src/backend/miniaudio/`，miniaudio v0.11.26 单头文件 vendor 进 `third_party/`。共享、独占、位精确三档都已实现，Windows 上 WASAPI 真实出声验证通过（`rendered=159840 frames, underruns=0`）。
+  **选它而不是手写 WASAPI**：一套 API 同时覆盖 WASAPI（共享+独占）与 Android 的 AAudio/OpenSL，手写 WASAPI 要 600–700 行且只解决 Windows。
+  适配层补的三处语义差距：①miniaudio 会静默重采样，所以 `Shared`/`BitPerfect` 在 `ma_device_init` 之后必须比对 `internalSampleRate/internalChannels/internalFormat`，不等就拆掉并报错；②`BitPerfect` 用「采样率/格式/声道全传 0 让 miniaudio 挑设备原生几何」实现，这是唯一能做到零转换的方式（WASAPI 独占永远用设备原生采样率，请求的 44.1k 会被静默忽略）；③`flush()` 在 miniaudio 没有对应物，用 `stop(); start()` 近似——WASAPI 的 `IAudioClient::Reset()` 本来就会丢弃端点里未播的帧。
 
-- [ ] **T-B06 音频文件格式支持**
-  已列出 21 种扩展名：mp3/flac/ogg/oga/opus/m4a/mp4/aac/wav/aiff/aif/ape/wv/wma/dsf/dff/mka/m4b/caf/w64/tta。实际能播几种取决于 FFmpeg 编译配置。
+- [x] **T-B06 音频文件格式支持**
+  已列出 20 种扩展名：mp3/flac/ogg/oga/opus/m4a/mp4/aac/wav/aiff/aif/ape/wv/wma/dsf/mka/m4b/caf/w64/tta。实际能播几种取决于 FFmpeg 编译配置。
+  **2026-11-28 用音频专用构建实测**（走 `mp3::create_decoder()`，非直接调 libav*）：flac / mp3 / vorbis(.ogg, .oga) / opus(.opus, .mka) / aac(.m4a, .aac ADTS) / alac(.m4a) / pcm_s16le(.wav) / pcm_s16be(.aiff) / wavpack(.wv) / tta(.tta) / wmav2(.wma) 全部解码成功，帧数与完整版 FFmpeg 逐一相同。
+  **`.dff` 已从扩展名列表移除**（2026-11-29）：FFmpeg 9.1 没有 DSDIFF 解复用器（只有 `.dsf`），`libavformat/allformats.c` 里只有 `ff_dsf_demuxer`；`iff` 是 Amiga IFF 不是 DSDIFF。留着这条扩展名等于承诺一个打不开的格式，所以去掉，格式适配记在下面「未定」。`smoke_test` 加了断言钉住「`dff` 不在列表、`dsf` 仍在」。
 
-- [ ] **T-B07 元数据读取（TagLib）**
-  标题、艺术家、专辑、时长、封面。
+- [x] **T-B07 元数据读取（TagLib）**
+  已实现（`core/include/mp3/metadata.h` + `core/src/backend/taglib/`）。读标题、艺术家、专辑艺术家、专辑、流派、年份、音轨号、碟号，以及采样率/声道/码率/时长，封面单独按需取（`read_cover()`）。三个实现要点：①**封面不是 `TrackMetadata` 的成员** —— 实测封面 18–42 KB，一万首会白占几百 MB，而几乎没人会看全部行的封面；②Windows 上 `TagLib::FileName` 是 class（内部 `const std::wstring`），`char*` 那支走 ANSI 码页，**UTF-8 路径必失败**（实测 `isNull()==1` + stderr `TagLib: Could not open file`），所以自己写了 `utf8_to_wide()` 转 UTF-16；③`FileName` 既不可默认构造也不可赋值，只能返回临时对象。UI 侧：`PlayerController` 在 GUI 线程同步读（实测 0.06–0.07 ms，换线程只换来生命周期问题），无标签时回落文件名且不报错。
 
 - [ ] **T-B08 封面缓存**
   缩略图按需生成，不每次读原图（一张 3000×3000 的封面解码要几十毫秒，列表滚动会卡）。
+  v0.2 已做的是**单曲封面显示**（`apps/windows/cover_provider.cpp`：`QQuickImageProvider`，解码时用 `QImageReader::setScaledSize` 让 JPEG 按 DCT 因子直接缩到 512 px，避免全解 36 MB）。**这个缓存只针对"当前播放的那一首"**；曲库网格/列表的缩略图缓存仍未做，那是这条待办的本体。
+  踩到的坑：`QImageReader` 没有 `QByteArray` 重载，而 `QByteArray` 能隐式转 `QString`，所以 `QImageReader reader(bytes)` 会静默选中**文件名**构造函数，去打开一个由二进制垃圾组成的路径（报 `File not found`）。必须用 `QBuffer` 包一层才是 `QIODevice` 重载。
 
-- [ ] **T-B09 拖拽进度条预览、松手才 seek**
-  拖动时显示预览时间，只在松手时真正 seek。否则每移动 1 像素发一次 seek，解码器被打爆。
+  **这条待办值不值得做——2026-11-27 实测数据**（同一台机器，Release 构建，各 30 次取中位数）：
 
-- [ ] **T-B10 键盘快捷键**
-  空格播放/暂停、方向键跳转。
+  | 步骤 | 耗时 |
+  | --- | --- |
+  | 从 FLAC 容器里取出 PICTURE（42 KB） | 128 µs |
+  | 把这张 500×500 JPEG 缩到 128×128 | 590 µs |
+  | 合计（冷路径，没有缓存） | **734 µs** |
+  | 改成读 5 KB 的现成缩略图 + 解码 | **168 µs** |
 
-- [ ] **T-B11 记忆上次状态**
-  音量、播放模式、窗口布局。
+  对 500×500 这一档，冷热只差 4 倍，一百张是 73 ms vs 17 ms，**都还够用**。真正拉开差距的是大封面：
+
+  | 封面 | 缩到 128×128 的单张耗时 |
+  | --- | --- |
+  | 3000×3000 JPEG | **4.3 ms** |
+  | 2000×2000 PNG | **34 ms** |
+
+  JPEG 的 `setScaledSize` 走 DCT 缩放，能省的只有 1/8 那一档，再往下就是要全解；PNG 没有 DCT 缩放，`setScaledSize` 帮不上任何忙，必须全解再缩。一百张网格滚动一遍：3000 的 JPEG 要 430 ms、PNG 要 3.4 秒，**这就是卡顿的来源，也是这条待办存在的理由**。
+  结论：**值得做，但不属于 v0.2**——v0.2 没有曲库网格，只有"当前播放这一首"，冷路径 734 µs 完全察觉不到。等 v0.3 曲库网格落地时一起做，届时缓存键用 `tracks.fingerprint`（跨设备、跨搬文件都稳定），缩略图存到应用数据目录下一个固定大小的目录里。
+
+- [x] **T-B09 拖拽进度条：松手才 seek**
+  已实现（`apps/windows/qml/SeekSlider.qml`）。三个必须一起解决的问题：①把 `value` 绑到播放位置又要允许拖动会形成回路——20 Hz 轮询会在拖动中不断抢回滑块，所以绑定带 `when: !pressed`；②每移一像素 seek 一次会打爆解码器，只在松手时发一次；③`Slider` 不是 `AbstractButton`，没有 `released` 信号，结束拖拽只能观察 `pressed` 的下降沿。
+
+- [x] **T-B10 键盘快捷键**
+  空格播放/暂停、左右方向键各跳 5 秒（`Shortcut` 三条）。
+
+- [x] **T-B11 记忆上次状态**
+  已实现：音量、播放模式（循环档位 + 随机开关）、窗口几何（`width`/`height`/`x`/`y`/`maximized`）。音量与播放模式走 `PlayerController::saveSettings()`／`loadSettings()`（`QSettings` 默认构造，靠 `main.cpp` 里的组织名/应用名定位到同一个 ini），窗口几何走 QML 的 `Settings { category: "window" }`，两者落在同一个配置文件里，不是两份。
+  三个实现要点：①**只在关闭窗口时写几何**，拖动过程中写会把配置文件刷成几十次每秒；②**最大化时不保存几何**，否则取消最大化会得到一个全屏大小的矩形；③恢复位置前先检查那块屏幕还在（`positionIsOnSomeScreen()`，要求至少 80×40 px 落在某个 `availableGeometry` 内），否则拔掉显示器后窗口会开在屏幕外、拖不回来。
+  读取时对音量做 `isFinite` + `clamp(0,1)`、对循环档位做 `clamp(0,2)`：配置文件是用户可以手改的文本，坏值不应该让程序起不来。写失败（只读配置文件、受管机器）时静默继续，`saveSettings()` 不去检查 `status()` —— 丢一个偏好不该变成播放错误。
+  **沙箱限制（记录备查）**：DSH 沙箱对本进程拦截 `%APPDATA%\Roaming` 的写入（`CreateDirectoryW` 返回 `ERROR_ACCESS_DENIED`、`CreateFileW` 返回 3、注册表同样被挡），而 `%LOCALAPPDATA%Low` 与工作目录可写。因此持久化用 `QSettings::setPath()` 指向工作区内目录的探针程序验证（3 项全过），没有改生产代码去迁就测试环境。
 
 - [ ] **T-B12 gapless 播放（预解码下一首）**
   v0.5。
@@ -141,6 +182,106 @@
 
   **结论**：Android 只承诺"尽力提升"——默认走 AAudio 原生采样率，能试 bit-perfect 就试，失败静默回落到 `Shared`（这一处允许回落，因为它本来就是尽力而为，与我们自己的 `BitPerfect` 档契约不矛盾）。DSD 在 Android 上只能走 DoP，原生 DSD 不做。
 
+- [x] **T-B18 Core 层播放器 `mp3::Player`**
+  `core/include/mp3/player.h` + `core/src/player.cpp`。解码线程 + 设备实时回调 + 应用线程三层，中间隔一个 SPSC 帧环形缓冲（0.5 秒容量）；回调里只读环形缓冲与原子量，绝不做分配、加锁或阻塞。
+
+  **修掉一个自己写出来的竞态崩溃**：第一版在 `open()` 里先启动解码线程、再用同一个线程去预填充 → 两个线程同时读写同一个 `Decoder`（契约要求单线程）→ 直接段错误。修法是把预填充拆成 `prefill()`（worker 不存在时由调用线程跑）与 `fill_at_least()`（worker 内部用），共用 `read_once_into_ring()`。
+
+  seek 精确到帧（实测 1.800 s 请求落 1.800 s），暂停时位置完全冻结（1.130 → 1.130，delta 0.0000），全程 `underruns=0`。
+
+- [x] **T-B19 Qt Windows 前端（v0.1 最小可听）**
+  `apps/windows/`：`main.cpp` + `PlayerController`（八个 `Q_PROPERTY` + 四个 `Q_INVOKABLE`，20 Hz 轮询核心并只在变化超过 1 ms 时发信号）+ `Main.qml` / `NowPlayingBar.qml` / `SeekSlider.qml`。
+
+  刻意没有的东西：曲库浏览、封面、音量条、标签读取（标题暂时用文件名）、多文件队列。v0.1 的验收标准只有一条——**打开一个文件，听到声音**。
+
+  已知限制：`QFileDialog` 走 QML `FileDialog`，Windows 上是 Qt 自绘的对话框而不是原生；`--help` 之类一概没有。（原先还有「命令行只接受一个文件参数」这一条，那个入口在 T-C13 收敛加歌入口时已删除，见该条规则 9。）
+
+- [x] **T-B20 音量：Core 层带渐变，UI 层一条滑块**
+  `core/include/mp3/gain.h` + `core/src/gain.cpp`（自由函数）+ `Player::volume()`／`set_volume()`。
+  **增益本身平凡，"不产生咔哒"才是难点**：跳变一个采样在安静段落和耳机上都听得见，所以变化跨一个设备块（约 10 ms）线性渐变——短到感觉即时，长到听不见。做成自由函数而不是 `Player` 的方法，因为算术才是有风险的部分（四种采样格式、两端饱和），也是唯一能脱离声卡做单元测试的部分（`core/tests/gain_test.cpp`，9 组 31 项断言）。
+  三个必须记住的细节：①**U8 的静音是 128 不是 0**，搞错不会削波而是加直流偏置（听起来是低频嗡嗡声，比明显缺陷更难查）；②`s32` 必须用 double 算 `llround`，`int32 × float` 在两端附近的舍入正好落在削波判定的地方；③增益等于 1.0 时**直接返回不乘**，保持采样逐位一致——解码测试就是靠这个比对。
+  QML 侧音量滑块与进度条同一套做法：`Binding { when: !pressed }` 单向绑，`onMoved` 才写回，否则 20 Hz 轮询会一直抢滑块。
+  顺带一条实测结论：`U+1F507`–`U+1F50A`（喇叭图标）**不在 `Segoe UI Symbol` 里**，会回退到 `Segoe UI Emoji`——所以音量标签用的是「音量」两个字而不是喇叭字形，字体回退的 48 MB 代价见 T-B19 的注释。
+
+- [x] **T-B21 播放队列 + 上一首/下一首 + 随机 + 循环**
+  `core/include/mp3/play_queue.h` + `core/src/play_queue.cpp`（`RepeatMode{Off,All,One}`，`next(bool manual)`／`previous()`／`reshuffle()`），App 层接在 `PlayerController` 上：打开文件即把**所在文件夹**设为队列（`QCollator::setNumericMode(true)` 自然排序，让 "Track 2" 排在 "Track 10" 之前）。
+  **洗牌是"生成一次顺序并保存"，不是"每次随机取一首"**（T-H03 的同一条规则）：两首歌时看不出区别，一百首时立刻暴露——会重复刚播过的，而且"上一首"回不到真正的上一首。重洗时机只有两个：播完一轮（避开刚播完那首）、手动按钮。
+  **"播完"与"用户暂停"必须能区分**：`poll()` 里先记 `was_playing`，核心 `poll()` 回收 EOS 后如果从 playing 变 not playing 且位置已在总时长 0.25 s 以内才算播完；用户按暂停时把 `awaiting_advance_` 置 false。少这一条，暂停在结尾附近就会被当成播完而自动跳到下一首。
+  队首按"上一首"回到当前曲开头（`seekTo(0)`），这是所有播放器的共识行为。`PlayQueue` 明确 `= delete` 拷贝构造与赋值，避免队列被意外复制成两份各自推进的游标。
+
+- [x] **T-B22 环形缓冲的部分写入必须保留余量（严重缺陷，2026-11-27）**
+  `core/src/player.cpp` 的 `FrameRing::write()` 是**部分写**语义（返回实际写入帧数，塞不下就不塞）——这是对的，生产者不能阻塞音频回调。错的是两处调用都忽略了返回值，把没塞进去的帧**直接丢弃**。修法是加一个 carry 缓冲：没进环的尾巴留在那里，下次写之前先补完。
+  **为什么这是"常见路径"而不是边界情况**：解码器按 MP3 帧粒度交付（实测 ~1254 帧/次），设备按 480 帧消费，两者不整除，环几乎总是接近满——所以每次接近满环都会截断一部分。
+  **症状**：一段 10.000 s 的文件 6.214 s 就播完（丢 3.76 s 音频），进度条却是对的（`playhead_` 按送进设备的帧数走）。听感是「明显加速 + 破音」：`phase.exe` 逐块拟合出 30 ms 周期的相位不连续（干净块 `resid 0.02%` → 过渡块 `51%` → 过渡块 `20%` → …），`an.exe` 报 440 Hz 被拟合成 438.23 Hz、相关系数只有 0.877、FFT 出现 431.4 / 467.65 Hz 两根边带。修后同一个采集是 **440.01 Hz、相关系数 0.999、边带完全消失**。
+  **为什么单测全绿也没发现**：没有任何一个测试量"墙钟时间 vs 内容长度"，解码与设备的单元测试各自都是对的。新增 `core.playback`（`core/tests/playback_test.cpp`）专门堵这个洞：播一个 1 秒的文件，要求墙钟比在 0.90–1.10 之间，并把音量设成 0.001（不能设 0——增益为 0 会走 `render()` 的静音分支，playhead 不推进，永远到不了 EOS）。
+  顺带修掉 `poll()` 的结束判据：还要求 `carry` 为空，否则最后那一小段会被判成"播完了"而丢掉。
+
+- [x] **T-B23 播放列表：SQLite 存储 + 侧栏面板（2026-11-27）**
+  `core/include/mp3/playlist.h` + `core/src/playlist.cpp`（`PlaylistStore`）+ `core/tests/playlist_test.cpp`（8 组）、`apps/windows/playlist_controller.h/.cpp`（两个 `QAbstractListModel`）、`apps/windows/qml/PlaylistPanel.qml`。表结构照 [DATA_MODEL.md](DATA_MODEL.md) §2.7 建，所以 v0.3 曲库落地时不用改表。
+  **本地路径不放进参与合并的行里**：`playlist_items` 是跨设备同步的实体，同一首歌在两台机器上的路径必然不同，路径塞进去会让对端的路径覆盖本机。所以路径放设备私有侧表 `playlist_item_sources(item_uid, path)`，`playlist_items` 只保留 `ref_fingerprint` / `ref_*` 这些与位置无关的引用。`playlist_items.track_id` 也保持 NULL——曲库是 v0.3 的事。
+  **顺序用稀疏 `order_key`**（间隔 1024），移动一条是单次 UPDATE；只有中点插到没有间隙时才整表重编号。省掉这个，每拖一次就要重写全部行。
+  **每次改动后整体重查 SQLite**，不做增量维护模型：一个列表几十行，全量重载是微秒级，换来的是"模型与数据库不可能不一致"。
+  **拖拽是两步手势**：按下记起点、移动只更新落点指示线、松手才提交 `moveItem()`。每次跨行就提交会因为控制器整体重查 SQLite 而重置模型，把按下一起取消掉。
+  **播放列表点一行 ≠ 打开一个文件**：`openFile()` 会把所在文件夹设成队列（文件管理器双击需要这个），但从列表里点一行时 next/previous 必须跟着用户正在看的列表走。所以新增 `PlayerController::playWithQueue(paths, index)`，队列显式给。
+  **丢失文件的条目仍显示、但不进队列**：用户需要看到它才能重新指向，而把它塞进队列会变成播放中的静默停顿。目标行会重新映射到新队列索引上。
+  **窄窗口的侧栏改浮层**：底栏硬下限约 470 px，250 + 470 = 720，所以 `width < 760` 时侧栏不再占布局、改为浮在播放器上（抽屉式），且首次变窄时自动收起。硬挤会把进度条与总时长推出右边界——点不到的控件比被盖住的封面更糟。
+  **软删除留到同步时再做**：现在 `delete_playlist()` / `remove_item()` 都是硬删除。墓碑的价值是"防止合并时已删除的条目被对端复活"，没有对端时它只是一行没人读的数据。
+  **加歌只有一条路：从队列行或另一个列表行右键「添加到播放列表」**（2026-11-28 改）。原来有个「添加」按钮开文件选择器，一次只能挑一个文件，而且会把已经在列表里的歌再添一遍——`addUrls()` 只按后缀过滤，从不判重。现在文件选择器整条路径删掉（含 `FileDialog addDialog` 与 `describe_file()`），加歌入口只剩队列页与播放列表页的多选右键菜单。
+  **判重按路径，不按内容指纹**：`PlaylistStore::add_items()` 先一次 SELECT 出该列表全部现有路径装进 `unordered_set`，逐条 `seen.insert(path).second` 判重，整批在一个事务里。结果用 `AddItemsResult{added, duplicate, no_path}` 回报，界面上拼成「已添加 %1 条，跳过：已存在 %2 条，%3 条没有文件路径」——**静默跳过是最坏的做法**，用户会以为加进去了。不用指纹是因为读指纹要读文件（1 万首就是几十秒），而"同一首歌"在这里只意味着同一个文件。
+  **路径必须在控制器里归一化**：`appendItems()` 把每条 `QFileInfo(...).absoluteFilePath()` 之后再交给 store。判重比的是字符串，相对路径与绝对路径会被当成两首不同的歌（实测数据库里出现过 `.probe/music/x.flac` 与 `D:/.../.probe/music/x.flac` 两条）。core 层故意只比原始字符串，归一化是拥有文件系统上下文的控制器该做的事。
+  **多选**：`ListView` 里 `selectedRows` + `lastClickedRow`，Ctrl 点切换、Shift 点范围、普通点单选（列表页还会顺带播放）。模型重建（`onModelReset`/`onCurrentChanged`）时清空选区——行号含义变了，留着会作用到错的行。右键菜单用 uid 而不是行号寻址目标列表：菜单比一次 reload 活得久，重命名或删除列表后行号会指错。
+
+- [x] **T-B24 设备变更用系统广播监听，不用心跳（2026-11-27）**
+  `core/src/backend/miniaudio/ma_output.cpp` 里的 `EndpointWatcher`（`IMMNotificationClient`）：直接向 WASAPI 端点枚举器订阅 `OnDefaultDeviceChanged` / `OnDeviceStateChanged` / `OnDeviceRemoved`。Core 层新增 `AudioOutput::can_detect_device_changes()` 与 `Player::can_detect_device_changes()`，`Player::Impl::handle_device_change()` 在 `poll()` 最前面检查标志并重建流（`close()` → `open(path)` → `seek(position)` → `set_volume()` → `start()`）。
+  **为什么必须自己监听**：miniaudio 的 `ma_device_stop__wasapi_nolock()` 结尾直接 `return MA_SUCCESS`，**不调 `ma_device__on_notification_stopped()`**；`ma_device_reroute__wasapi()` 在重路由失败时只打一行日志 `[WASAPI] Reinitializing device after route change failed.`，**不发 `rerouted` 通知**。所以"拔耳机"这条路对上层完全静默，只靠回调永远发现不了。
+  **为什么不用心跳**（第一版实现，已删除）：心跳只能发现"帧数不动"，发现不了"设备换了但流还活着"——实测报告的症状正是后者：「我拔掉耳机后重新插入耳机，系统已经自动默认输出到耳机了，但软件仍然在用扬声器出声」。而且心跳有误报风险：调用方 1 ms 轮询时会在两个 10 ms 设备周期之间攒够"无进展"次数，把好设备拆掉（当时靠改成墙钟阈值才压住，但那只是在补心跳自身的洞）。
+  **只监听 `eRender` + `eConsole`**：`eConsole` 不是猜的——miniaudio 打开流时 role 恒为 `ma_eConsole`（`miniaudio.h:23077`）。并且所有事件都先与"当前实际绑定的端点 id"比对，插一个 USB 麦克风（采集端点）或加一个第二输出都不会拆掉正常播放的流。
+  **回调里只允许置标志**：它跑在 COM 工作线程上，miniaudio 的契约禁止在通知回调里 restart/uninit 设备，阻塞该线程还会拖住全系统的设备通知。重建在 `poll()` 里做（控制线程）。
+  **未播放时不重建**：暂停状态拔耳机，`handle_device_change()` 直接返回——没东西可救，而且重建会丢掉当前文件与位置。`play()` 失败时另有恢复路径（`DeviceError` / `DeviceDisconnected` / `NotFound` 三个错误码触发）。
+  **两处竞态是这一轮真实修掉的**：①`device_changed_` 是 `std::function`，会被 COM 线程、音频线程与 GUI 线程同时读写——`set_device_changed_callback()` 与两处调用点现在都经 `callback_mutex_` 复制后释放锁再调用（不能持锁调用，否则回调重入就死锁）；②`EndpointWatcher::stop()` 里 `UnregisterEndpointNotificationCallback()` 不会等待已在执行的回调，而该回调解引用 `this`，所以加了 `callbacks_in_flight_` 计数并最多等 500 ms（卡死的 COM 线程不能挂住程序退出）。
+  **`can_detect_device_changes()` 为什么要暴露**："回调没触发"有两种截然不同的原因——什么都没发生，或这个后端根本没在监听。Null 后端恒为 `false`，Android 将来接 `AudioDeviceCallback` 后才为 `true`，此时唯一发现手段就是失败的 `start()`。
+  新增测试 `core/tests/output_test.cpp` 的 `test_device_change_wiring()`：Null 后端不得谎称能检测；真设备上装回调后静置 300 ms 必须**零次**触发（误报会导致每首歌都重建设备）；清空回调必须安全。
+  新增探针实测：`can_detect_device_changes (fresh output): 1` / `(after open): 1` / `recoveries: 0`，端点列表为「扬声器」「耳机」，默认是耳机。
+  **仍未验证的部分**：物理拔插耳机需要真机操作，我做不了；通过 `IPolicyConfig::SetDefaultEndpoint` 模拟切换的探针在 COM 调用内部崩溃（手写 vtable 槽位与当前 Windows 版本不符），已放弃该路径——它是系统级副作用，本来也不该由测试去改用户的默认设备。
+
+- [x] **T-B25 播放队列持久化 + 侧栏队列页 + 下一首播放（2026-11-27）**
+  `core/include/mp3/play_queue_store.h` + `core/src/play_queue_store.cpp`（`PlayQueueStore`）+ `core/tests/play_queue_store_test.cpp`（5 组 47 项断言）、`apps/windows/queue_model.h/.cpp`、`apps/windows/qml/QueuePanel.qml`。队列存进**同一个 `playlists.db`**：一个库要开、要备份，多一个库文件只会多一处会丢的东西。
+  **表结构比 [DATA_MODEL.md](DATA_MODEL.md) §2.9 多一列 `uid`**：数据模型假设原地插改、rowid 就够；这里每次保存是整体重写，rowid 不稳定，侧表无从 join，`uid` 才是跨重写稳定的身份。文件路径与显示缓存（title/artist/duration_ms）放设备私有侧表 `play_queue_sources`，`play_queue.track_id` 保留但恒 NULL，v0.3 接曲库时再填。
+  **保存是单事务整体重写，不做增量 insert/move/墓碑**：增量是给同步合并用的，队列不同步、没有合并；几千行整体重写约 1 ms，换来的是不必记 revision 与墓碑。当前曲按 **uid** 存而不是索引——索引在队列被编辑过之后就没有意义了。
+  **加载时不校验文件是否存在**：一堆已经搬走的文件必须仍能加载，用户要看到自己排过什么。缺失是界面问题（`QueueListModel` 重建时 stat 一次，变灰 + 副行「文件不存在」），不是丢队列的理由。恢复时也**不自动开始播放**——开机就出声不是好意。
+  **"add to queue" 与 "play next" 是两个不同的调用**（`PlayQueue::append()` 与 `insert_after_current()`），前者追加到末尾、后者插在当前曲紧后面。`play_next` 条目在播它期间仍在队列里，离开时才 erase；`previous()` 不消耗它（用户覆盖了前进方向，被跳过的条目不算用掉）。
+  **界面只给 `play_next` 上色**（标题用强调色），其余三种不上色——四种都上色要用户记四套规则，日常看不出区别。数据层仍记四种（`origin_name()` / `parse_origin()` 的四个字符串被测试钉住拼写）。
+  **三个真缺陷是这一轮修掉的**：①重启后队列有内容但中间写着「尚未打开文件」——`loadQueueFromStore()` 只恢复了队列没恢复标签，补 `loadMetadata()`；②重启后封面是空方块——构造函数里队列恢复跑在 `setCoverProvider()` **之前**，新增 `metadata_path_` 让 provider 晚到时重读；③空队列时提示文案被 `ListView` 挤到面板底部，`ListView` 加 `visible: queueSize > 0`、提示 `Layout.fillHeight` + 双居中。
+  **时长不能靠 `has_tags()` 做门**：`make_queue_entry()` 原来写成 `read_metadata(...).ok() && meta.has_tags()` 才取 `duration_ms`，于是裸 WAV 在队列里没有时间。音频属性来自容器头，与有没有标签无关，改成只判断 `.ok()` 与该字段是否大于 0。
+  **数据库目录可写性不能用 `QDir::mkpath()` 判断**：它对「已经存在但不可写」的目录仍返回成功，而 SQLite 要在库旁边建 `-wal`/`-shm`。`apps/windows/app_storage.cpp` 的 `directory_is_writable()` 改成真建一个临时文件再删；失败回落到 `applicationDirPath()/data/`。
+  实测：`.probe/pq/build/pq_probe.exe` 21 项断言全过（含一次性条目消耗时机、跨重启按 uid 恢复、缺失条目仍加载但不播、时长被缓存）；`ctest` 从 8 套变 9 套（新增 `core.queue_store`）。
+
+- [x] **T-B26 字体引擎改用 FreeType，压掉缺字形时的字体库扫描（2026-11-28）**
+  Qt 的 Windows 平台插件默认用 DirectWrite。某个控件要渲染它当前字体没有的字形时，DirectWrite 会让 Qt 扫描并注册整个字体目录。实测一个 `U+266F`（♯）出现在一行列表标题里：私有工作集 **+18 MB**、句柄 **+400**、多注册 **217 个字体族**（Adobe Devanagari、Bahnschrift 全家、Calibri、Consolas、雅黑各字重……）。与行数无关：1 行和 1000 行代价相同。
+  触发码位已逐个隔离测过：`♯ U+266F`、`∀ U+2200`、罗马数字 `Ⅰ/Ⅱ/Ⅲ U+2160-2162`、emoji 触发；`☆ U+2606`、`△ U+25B3`、`π U+03C0`、`é U+00E9` 不触发。
+  改为 FreeType 后该开销消失，且对照截图（🎵 ♯ ∀ Ⅱ Ⅲ △ ☆ π é 与中文）无可辨差异。实测 1000 行真实标题 68.7 → 48.0 MB、5000 行 69.2 → 52.0 MB、20000 行 80.1 → 63.7 MB。
+  落地在 `apps/windows/main.cpp` 的 `configure_font_engine()`，在 `QGuiApplication` 构造**之前**调 `qputenv("QT_QPA_PLATFORM", "windows:fontengine=freetype")`——平台插件只读一次，晚设无效。
+  **留了切回 DirectWrite 的口子**，因为这是替换 Qt 的一个后端。优先级从高到低：环境变量 `MP3_FONT_ENGINE=freetype|directwrite`（诊断与测试用）→ 已显式指定平台或引擎的 `QT_QPA_PLATFORM`（offscreen 测试、将来非 Windows 端口）→ 设置键 `ui/font_engine`（默认 `freetype`）→ 内置默认 `freetype`。
+  试过但更差的方案（都已回滚）：只给某一个 `Label` 指定 `font.family`（其他控件仍触发扫描）；全局 `QGuiApplication::setFont()` + `setFamilies()`（Material 主题各控件自己设 `font`，覆盖不到，实测反而从 62.9 涨到 66.9 MB）；改用 `Noto Sans SC`（有效，但不是所有 Windows 都装了）。
+  实测开关有效：设置键设成 `directwrite` 后 1000 行标题回到 72.8 MB / 1757 句柄，删掉键回到 55.4 MB / 1333 句柄。
+  布局回归：1240/1530/1810/2000 四个宽度逐个截图核对，最小窗口 620×420 逻辑下标题不再被压成省略号，底栏控件与退让优先级不变。
+
+- [ ] 🧑 **T-B27 设置界面里暴露字体引擎开关**
+  T-B26 的开关目前只能通过注册表/配置文件（`ui/font_engine`）或环境变量切换，用户无从下手。等设置界面做出来时加一项：默认 FreeType，可切 DirectWrite，切换后提示"重启生效"（平台插件只在启动时读）。
+  文案要说明它是**单个字符就 +18 MB** 的那类问题的逃生口，不要写成"渲染质量选项"——两者在截图上看不出差别，写成质量选项会让人以为有更好的那个。
+
+
+- [x] 🧑 **T-B28 解码器容错：单个坏帧不应中断整首播放**
+  2026-11-28 实测发现：`test_music/Bandari - Snowdreams.flac`（22,742,470 B）解到**最后一个包**（第 3160 包之后那个 33 字节的残包）时报 `Invalid data found when processing input`。此时已经正确解出 **12,940,146 帧 / 293.43 秒**，只差结尾约 0.1 秒。
+  对照：`ffmpeg -i <file> -f null -` 对同一文件打 4 行错误（`invalid sync code` / `invalid frame header` / `decode_frame() failed` / `Decoding error: Invalid data found`），但**退出码 0、输出完整的 51,760,584 字节**（12,940,146 帧 × 4 字节）——CLI 把它当警告跳过，我们把它当致命错误。
+  **已按方案 A 修复（2026-11-29）**：跳过坏包、**不调 `avcodec_flush_buffers()`**、连续 32 次失败才判错。改在 `core/src/backend/ffmpeg/ffmpeg_decoder.cpp` 的 `decode_some()` 两处错误分支（send 与 receive），新增常量 `kMaxConsecutiveDecodeErrors = 32` 与成员 `consecutive_errors_`（拿到一帧就清零，所以是"连续"而不是"总数"）；`close()` 与 `seek()` 里一并复位。`core/src/player.cpp` 未改动。
+  **为什么不用 flush**（原本候选方案 b 的核心动作）：实测同一坏文件「跳过不 flush」vs「跳过并 flush」逐字节比 PCM —— FLAC / ALAC / TTA / WavPack 完全相同，但 **AAC 从错误点起 2048 样本（0.058%）不同，最大差 0.129（约 -18 dBFS）**。AAC 有跨帧重叠相加状态，flush 清掉它，接缝就成了一声可听的咔嗒。ffmpeg CLI 自己也不 flush（`fftools/ffmpeg_dec.c` 解码出错只 `decode_errors++` 然后 `continue`）。另一条佐证：不 flush 的跳过输出与 CLI 逐字节相同（FLAC 51,744,200 B 与 51,760,584 B 两个样本都 `cmp` 无差异）。
+  **为什么需要上限**：把 FLAC 每 4 KB 清零 2 KB（半坏）会产生几百次连续失败，没有上限就空转几千次并播出一小段噪音。实测半坏的 22 MB FLAC 在 18 个块后返回 `DecodeError: cannot submit packet: Invalid data found`。
+  **实测恢复量**（跳过坏包丢掉多少）：真实 FLAC 尾包坏丢 4096 帧 = 92.9 ms；FLAC 中段坏丢 92.9 ms 且之后与干净解码逐字节相同；ALAC 丢 46.4 ms（接缝跳变 0.0000）；TTA 丢 1045 ms（TTA 一帧约 1 s）；MP3 丢约 522 ms；AAC 丢约 209 ms。改前同批文件全部停在错误点（FLAC 只解 1433/3159 帧、WavPack 224/431、TTA 20/38）。
+  **回归测试**：`core/tests/decoder_test.cpp` 新增 `test_damaged_packet_does_not_end_track()`，fixture 以字节数组内嵌在 `core/tests/test_flac.h`（1310 s、100 Hz 单声道 FLAC 剥掉 PADDING 后仅 1758 B，128 帧；100 Hz 是为了让文件小，解码器不关心采样率）。测试把它写到临时文件、在 offset 400 处清零 150 字节，断言读到 `EndOfStream`、恢复的样本数 > 100000（131000 的 76%）且 < 131000（坏帧本身被丢掉而非伪造）。改前该用例会在第 24 帧停住。
+  **验证**：真实文件现在解出全部 12,940,146 帧并正常结束（改前报错中断）；干净 FLAC/MP3 无回归；`ctest` 9/9 通过。
+  仍未做：`Player` 层没有暴露"跳过了几个包"的计数（用户与测试目前无法感知发生过容错）。
+
 ---
 
 ## C. 曲库
@@ -161,7 +302,9 @@
   **文件丢失不等于用户删除。** 文件丢失是 `tracks.has_local_file = 0`（记录保留，等你插回移动硬盘），用户主动删除是 `DELETE tracks` 行。曲库不同步之后这里反而简单了——不需要墓碑，因为删歌不用传播。混用会导致真实故障：拔掉移动硬盘 → 扫描把全部歌标记删除 → 插回去墓碑挡住恢复。
 
 - [ ] 📐 **T-C04 扫描策略：剥标签取指纹 + 增量扫描**
-  指纹从「文件大小 ‖ 前 256KiB ‖ 后 256KiB」改为**先剥掉 ID3v2/APEv2/ID3v1 再对纯音频区间取哈希**。实测同一首音频在 5 种标签组合下指纹完全一致；原先的写法给文件写 217 字节 ID3v2 标签后指纹就变了，同一首歌变成两首。
+  指纹从「文件大小 ‖ 前 256KiB ‖ 后 256KiB」改为**先定位音频区间再对区间头尾取哈希**。实测同一首音频在 5 种 ID3 标签组合下指纹完全一致；原先的写法给文件写 217 字节 ID3v2 标签后指纹就变了，同一首歌变成两首。
+  **音频区间要按容器解析，不能只剥 ID3**：MP3/APE/WV 剥头尾标签即可；FLAC 要遍历 metadata block 链（`PICTURE` 可以大到几百 KB）；MP4 要遍历顶层 box 取 `mdat` 载荷；OGG 要跳过头部 packet。实测 FLAC 加 650KB 封面后，文件前 256KiB 全是封面数据，按"文件头尾"算出的指纹会跟着封面变。
+  其余 17 种扩展名退化为整文件头尾，代价是改标签会改指纹（写进 DEPENDENCIES 的能力边界）。
   代价：文件中间音频数据的改动检测不到（头尾法本来就检测不到），对音乐播放器无影响。
   扫描时机：设置页提供手动扫描按钮，另加「启动时扫描变更」开关（默认开）。不做文件系统监听——Windows 监听 8 万目录会出问题，Android 的 SAF 根本不支持。
   性能实测：纯 `stat` 枚举 10 万文件 3.0 秒；头尾各 256KB 指纹 0.5 ms/首；全量写库 10 万行 506 ms。**增量必须做到"文件没变就不算指纹"**，否则每次启动要读几十 GB。
@@ -198,8 +341,10 @@
   将来若上 FTS5，应用 `unicode61` + 自己实现中文二元组分词，**不用 trigram**。
 
 - [ ] 📐 **T-C07 跨设备曲目身份：`fingerprint`**
-  **先剥掉 ID3v2 / APEv2 / ID3v1 标签，再对纯音频区间取** `SHA-256(音频长度 ‖ 前 256KiB ‖ 后 256KiB)`。与路径、修改时间、设备、标签全都无关；40MB 的 FLAC 只读 512KB。
-  **为什么要剥标签：** 实测给文件写 217 字节 ID3v2 标签，头尾哈希立刻变，同一首歌变成两首，播放次数和评分全丢。而改标签、补封面、回写 ReplayGain 每天都在发生。剥标签后同一段音频在 5 种标签组合下指纹完全一致（裸音频 / ID3v2 200B / ID3v2 3000B / +APEv2 / +APEv2+ID3v1），代价为零——仍然只读 512KB，只是把起点挪过标签头、终点挪到标签之前。
+  **先定位音频区间，再对区间头尾取** `SHA-256(音频长度 ‖ 前 256KiB ‖ 后 256KiB)`。与路径、修改时间、设备、标签全都无关；40MB 的 FLAC 只读 512KB。
+  **四种容器精确解析**（MP3/FLAC/MP4/OGG），其余 17 种扩展名退化为整文件头尾。详见 T-C04。
+  **为什么要剥标签：** 实测给文件写 217 字节 ID3v2 标签，头尾哈希立刻变，同一首歌变成两首，播放次数和评分全丢。而改标签、补封面、回写 ReplayGain 每天都在发生。剥标签后同一段音频在 5 种标签组合下指纹完全一致（裸音频 / ID3v2 200B / ID3v2 3000B / +APEv2 / +APEv2+ID3v1）。代价不是零：MP3 是零，FLAC/MP4/OGG 要一次容器头解析（常数级，与文件大小无关）。
+  **容器解析的实测依据**：FLAC 加 650KB 封面后 metadata 区 658,701 字节，文件前 256KiB 全是封面；MP4 的封面在 `moov.udta.meta.ilst`，`mdat` 载荷区间两版不变。不解析容器，"改标签不改指纹"这个承诺在 FLAC/MP4 上不成立。
   局限一：同曲不同编码版本（FLAC vs MP3）指纹不同，视为两个文件。**这是有意的**——音质不同确实是不同的东西。
   局限二：文件中间音频数据的改动检测不到。头尾法本来就有这个盲区，对音乐播放器无影响。
 
@@ -266,6 +411,84 @@
   **必须逐字比较，不能整串拼接**：`李荣浩`(`lironghao`) vs `林俊杰`(`linjunjie`) 整串拼接得出 `lin < lir` → 排反了；逐字比较 `li` 是 `lin` 的前缀 → 正确。用 `\x00` 分隔拼接等价于逐字比较。
 
   **多音字按第一读音固定**（不猜「重庆」/「重复」），超出字典按码位兜底。列现在就在表里（可 NULL），**v0.3 扫描时才填值**。
+
+- [x] 📐 **T-C13 曲库成为唯一的标签来源；加歌入口收敛到曲库**
+  现在标签存了两份：`playlist_items.ref_title/ref_artist/ref_album/ref_duration_ms` 一份、`play_queue_sources.title/artist/album/duration_ms` 一份，曲库还没有。同一首歌在两处显示不一致（实测：从队列拷进列表，专辑名丢失——队列当时压根没有 album 字段），改一次标签要改两处。定案改为**只存一份**。
+
+  **规则：**
+  1. **唯一的标签来源是 `tracks`。** 播放列表与播放队列都不存标签，只存引用。
+  2. **只能从曲库添加到播放列表/播放队列。** 添加时在目标条目里登记"这条的标签取自曲库的哪一项"，即写 `track_id`。
+  3. **播放列表 → 播放列表用复制，不用引用。** 被引用的列表若没有同步到本机，引用就是悬空的；复制产生新 `uid`、新 `order_key`、同一个 `track_id`。
+  4. **播放队列 ↔ 播放列表互拷，走同一条路**：先按 `track_id` 回曲库取到曲目，再按规则 3 复制。
+  5. **登记找不到就失败，不猜。** 目标条目在曲库里的那条没了、或同步到 B 设备而 B 设备没有对应登记，拷贝必须失败并提示「曲库无相应条目！」——半途显示成空行比报错更难查。
+  6. **显示规则**：本机 `track_id` 有效时一律读 `tracks`；`track_id` 为空或指向已删除的行时，才退回 `ref_*` 兜底显示（见规则 8）。
+  7. **指纹是跨设备重新登记的手段。** B 设备收到条目后按 `ref_fingerprint` 查自己的曲库，命中就拿到 B 本地的 `track_id`，标签自然来自 B 的曲库。**指纹算法属于 v0.3 扫描器，现在 `ref_fingerprint` 全是 NULL，所以这条路要等指纹落地才能跑通。**
+  8. **`ref_*` 不是缓存，是同步兜底。** 它只在"本机没有这条曲目"时被读——例如 Windows 上 300 首的列表同步到只有 250 首文件的 Android，剩下 50 条靠它显示歌名而不是空白。曲库不同步（T-E14），所以这部分不能删。
+  9. **命令行添加歌曲的功能一并删除。** 现在 `mp3_windows_app.exe <文件>` 会打开并播放该文件，是"音频只从侧栏进来"这条规则的唯一例外；入口收敛到曲库之后这个例外没有存在理由。删除与本节同批做（原先记在「未定」）。
+
+  **建表按 [DATA_MODEL.md](DATA_MODEL.md) §2.2–2.5 建全**（`artists` + `albums` + `tracks` + `track_files`），不建临时简化版。理由：`tracks` 的 `album_id`/`primary_artist_id` 是外键，先用纯文本列再拆表等于 schema 改两次、迁移两遍。`artists.pinyin_key` / `albums.pinyin_key` 可留 NULL 等扫描器填；`tracks.fingerprint` 不能留 NULL（`NOT NULL UNIQUE`），建行时必须算出来。
+
+  **登记动作（`register_file`）**：按绝对路径查 `track_files`，命中就直接返回 `track_id` 且**不读标签、不碰文件**；没命中则走扫描器同一条单文件入库流程（算指纹、`INSERT tracks`、按需建 `artists`/`albums`、`INSERT track_files`、算 `work_key`/`title_norm`），**共用一份代码**。不能"只读标签就插行"——指纹只能由音频算出。只在"加入播放队列/播放列表"时发生，不是任何文件进入应用都登记——入口收敛之后，能进来的文件必然来自曲库，正常情况下永远走命中分支。
+
+  **现有数据迁移：不做**（你的决定）。库里已有的旧条目没有 `track_id`，不写迁移方案；届时它们按规则 6 退回 `ref_*` 显示，能看不能拷。
+
+  **队列侧表要缩**：`play_queue_sources` 的 `title` / `artist` / `album` / `duration_ms` 四列删除，只留 `path`。注意 `play_queue_sources` 是 v0.2 建的，已有数据的库需要迁移（`CREATE TABLE IF NOT EXISTS` 不会删列，得走建新表 + 搬数据 + 改名）。
+
+  **涉及面**：`core` 新增 `LibraryStore`（`register_file` / 按 `track_id` 批量取标签 / 按指纹查）、`playlist.cpp` 改读取与 `add_items`、`play_queue_store.cpp` 改结构、`queue_model.cpp` 改数据来源、`player_controller.cpp` 与 `playlist_controller.cpp` 改登记与拷贝、`main.cpp` 删命令行入口。QML 不用动。
+
+  **落地情况（2026-11-29，本轮做曲库核心 + 单文件登记 + 连接列表/队列；目录扫描器下一轮）：**
+  - 新增 `core/include/mp3/library.h` + `core/src/library.cpp`（`LibraryStore`）：建 `artists` / `albums` / `tracks` / `track_files` / `track_artists` / `tracks_search` 六张表；`register_file()` 两步（命中 `track_files.file_path` 直接返回、不读盘；否则算指纹 → `read_metadata` → 按需建 artists/albums → INSERT tracks + `track_artists` + `tracks_search` → INSERT/UPDATE `track_files`），整段在 `BEGIN IMMEDIATE` 内。`file_mtime` 用毫秒（racy 保护要拿它和 `fp_verified_at` 比 2000 ms 窗口）。
+  - schema 抽到 `core/src/library_schema.h`（`detail::kLibrarySchema`）：三个 store 共用一个库文件，列表条目要 JOIN `tracks`、队列外键要引用 `tracks`，所以谁先打开都跑这段 SQL，没有打开顺序依赖。
+  - `playlist_items.track_id` 加 `REFERENCES tracks(id) ON DELETE SET NULL`；`list_items()` 改 `LEFT JOIN tracks/artists/albums` 读标签，**`COALESCE(t.title, i.ref_title, '')`**：本机曲库没有这首时退回 `ref_*` 显示，LEFT 而非 INNER 保证条目不消失。`add_item` 无路径直接失败；`add_items` 先做廉价过滤（`no_path`/`duplicate`）再逐个登记，登记失败计入 `AddItemsResult::unregistered` 并跳过（一个坏文件不毁整批）。
+  - **登记必须在调用方 `BEGIN IMMEDIATE` 之前**：`LibraryStore` 是同一库文件的第二个连接，在事务里登记会阻塞在自己的锁上直到 busy timeout。
+  - `play_queue.track_id` 改为**可空** `REFERENCES tracks(id) ON DELETE SET NULL`（与列表一致；早期写的 `NOT NULL` + `CASCADE` 会让"文件被移走的旧条目"从队列里消失）；`play_queue_sources` 只留 `(entry_uid, path)`，旧库走 `migrate()`（`PRAGMA foreign_keys` 不能在事务内改，所以绕在事务外：关外键 → 建新表搬数据 → DROP + RENAME → 提交 → 恢复外键）。`load()` 读到 `track_id` 为空的条目时调 `register_file()` 重新登记并写回；`PlayQueueStore::describe()` 供调用方建条目用（标签只从曲库来）。
+  - `player_controller.cpp` 的 `make_queue_entry()` 不再 `read_metadata`，改调 `queue_store_.describe()`；store 没开时降级为无标签条目。`queue_model.cpp` 的 `missing` 改为 `track_id == 0` 或 `!exists(path)`。
+  - `playlist_controller.cpp` 的 `addQueueRows()` 只传路径，不再复制队列里的标签；跳过原因加「曲库无相应条目 %1 条」。
+  - `apps/windows/main.cpp` 删掉命令行打开文件的整段解析与 `openInitialFile()`（规则 9）。
+  - 测试：新增 `core/tests/library_test.cpp`（9 组）与 `core/tests/text_test.cpp`；`playlist_test.cpp` / `play_queue_store_test.cpp` 改为用真实 WAV fixture（曲库要读文件才能登记）。`ctest` **11/11 通过**。
+  - 未做：目录扫描器（T-C14）、`pinyin_key` 填充（T-C12）、`ref_fingerprint` 填充（依赖扫描器）、界面（本轮明确不写 UI）。
+
+- [ ] **T-C14 目录扫描器：文件夹树 → 曲库**
+  用户在「音乐文件夹」里添加目录、在树上勾选要扫的部分，点扫描后从勾选的目录递归枚举。`(size, mtime)` 判增量、racy 保护、重命名识别、后台补标签。算法见 §2.8.2 与 T-C03/T-C04/T-C05。
+
+  **文件夹树（§2.8.1.1）**
+  1. **数据**：新表 `library_folders(path PRIMARY KEY, checked, added_at)`，**只存显式设置过的节点**。生效状态按最长前缀匹配算：从目录自身向上找第一个有行的祖先，`checked = 1` 就扫、`0` 就跳过、都没有就不扫。
+  2. **勾选一个节点时清空它子树内的显式设置**，再写入该节点本身。这样"勾选父节点 → 更深层全部跟着勾选"在数据上字面成立。
+  3. **父取消 + 子勾选 = 只扫那个子目录**（用户定案：允许子节点覆盖父节点）。
+  4. **半选框**：节点生效状态是勾选但子树里有显式取消（或反之）→ 半选。两端都有现成三态组件：Qt `CheckBox { tristate: true }`（已实测，配合 `TreeView` + `TreeViewDelegate` 正常渲染三种状态）、Compose `TriStateCheckbox`。
+  5. **树节点不入库**：展开时现读磁盘子目录（**包括隐藏目录**，用户定案），只列目录不列文件；磁盘新增子目录不需要任何同步动作。
+  6. **路径归一化两端不同**：Windows 分隔符统一 `/`、去尾部分隔符、**大小写不敏感**；Android 比的是**解码后的 SAF document id**（`primary:Music`），不是 `content://` URI 字符串。
+  7. **重复添加合并**：定位到树里已有节点并展开，不改勾选状态。有树之后不存在"两条并列路径互为父子"。
+  8. **入口只有手动扫描**（`library.scan_on_start` 默认关）；添加目录后默认勾选。
+
+  **扫描**
+  9. **枚举与写库分两步**：先纯 `stat` 走完整个目录树（10 万文件约 3.0 秒），再开一个事务写库。边走边写会让一次 10 万文件的扫描变成 10 万次小事务。
+  10. **枚举时遇到 `checked = 0` 的显式取消节点就跳过整棵子树**——这是"排除子目录"唯一的实现点。
+  11. **重命名识别必须排在插入之前**：先把所有 `track_files.present` 置 0，再逐文件判断——路径已在库则更新 size/mtime；否则找 `present = 0` 且 `(size, mtime)` 相同的行认作改名；最后才按指纹查/建 `tracks`。顺序错了会撞 `UNIQUE constraint failed: track_files.file_path`。
+  12. **增量判据**：`(size, mtime)` 都没变就不算指纹。racy 保护按 T-C05 的两个条件（`mtime + 2000ms > fp_verified_at` **且** `mtime <= 本次扫描时刻`）。算指纹前后各 `stat` 一次，不一致就跳过该文件。
+  13. **取消勾选 = 不在场**：枚举不到的文件 `present` 保持 0，`has_local_file` 变 0，界面灰条，`tracks` 行不删。与"文件被移走"同一套处理，不需要额外分支。
+  14. **扫描必须可中断**：用户切走或关窗口时不再继续写库，下次接着扫（按 `added_at` 或 `fp_verified_at` 为空的文件继续）。
+  15. 扫描完刷新 `tracks.has_local_file`（有 `present = 1` 的文件才是 1）。
+
+  **不做**：文件系统实时监听（Windows 8 万目录会出问题，Android SAF 不支持）。
+
+- [ ] **T-C15 音乐文件夹设置页：目录树 + 三态勾选 + 手动扫描**
+  用户定案的交互（Windows 与 Android 同一套）：添加音乐文件夹（可多个）→ 新加的默认勾选 → 在树上勾选/取消 → 点扫描。**本轮不写 UI**，本条只记规格。
+  1. **树只列目录不列文件**；展开时现读磁盘子目录，**包括隐藏目录**（用户定案）。不做全盘预扫，展开即枚举。
+  2. **三态**：勾选（含子树）/ 半选（子树里有例外）/ 未选。点父节点 → 整棵子树跟着变（数据上表现为清空子树内的显式设置后写入父节点）；点子节点 → 只改它自己，父节点自动变成半选或全选。
+  3. **组件**：Windows 用 `TreeView` + `TreeViewDelegate` + `CheckBox { tristate: true }`（已实测可用）；Android 用 `LazyColumn` + 缩进 + `TriStateCheckbox`。**两端都不引入第三方树库**——树的核心只有懒加载与状态传播两件事。
+  4. **添加目录**：调系统目录选择器（Qt `FolderDialog`、Android SAF `ACTION_OPEN_DOCUMENT_TREE`）。重复添加时定位到已有节点并展开，不改勾选状态。
+  5. **扫描按钮**在页面上，与树同页；扫描中显示进度与「终止」按钮（T-C14 第 14 条）。
+  6. 路径归一化按 T-C14 第 6 条（Windows 大小写不敏感、Android 用 SAF document id）。
+  7. 页面归属：设置页的「曲库」分项。与 T-B27（设置界面）一起做。
+
+- [ ] **T-C16 设置项：清空曲库**
+  用户定案：在「设置」增加一个「清空曲库」，小字描述「删除已登记到曲库的所有条目，不删除源文件」。
+  1. **删除范围**：`tracks` / `track_files` / `artists` / `albums` / `track_artists` / `tracks_search` 六张表全部行。`ON DELETE CASCADE` 会带走 `track_artists` 与 `tracks_search`；`artists`/`albums` 没有子表引用它们（`tracks` 上是 `SET NULL`），要单独 `DELETE`。
+  2. **保留**：`library_folders`（目录与勾选状态）、播放列表与队列（条目的 `track_id` 被 `ON DELETE SET NULL` 置空，退回 `ref_*` 兜底显示，能看不能播）、播放历史与统计（它们是独立表，按 `fingerprint`/`stats_key` 存，不依赖曲库）。
+  3. **必须二次确认**，说明「下次扫描会重新登记，指纹要重算」——10 万首约 50 秒。
+  4. 清空后 `VACUUM` 一次，把文件缩小（曲库 10 万首的行体积不小）。
+  5. 执行完回到设置页，不需要重启。
 
 ---
 
@@ -390,8 +613,7 @@
       hidden_at    INTEGER NOT NULL,   -- 用户点删除的时刻
       restored_at  INTEGER,            -- 之后又重新统计的时刻；NULL = 一直隐藏
       updated_at   INTEGER NOT NULL,
-      updated_by   TEXT    NOT NULL,
-      revision     INTEGER NOT NULL DEFAULT 1
+      updated_by   TEXT    NOT NULL
   );
   ```
 
@@ -444,7 +666,9 @@
 ## E. 同步与备份
 
 - [ ] 📐 **T-E01 同步字段**
-  `updated_at` / `updated_by` / `revision` / `deleted_at`。`updated_by` 是时钟打平时的确定性裁决者，避免"每次同步结果都不一样"。
+  `updated_at` / `updated_by` / `deleted_at`。`updated_by` 是时钟打平时的确定性裁决者，避免"每次同步结果都不一样"。
+  **没有 `revision`。** 早期设计里有它（"单行被修改的次数，供冲突检测"），但合并全程只用 `(updated_at, updated_by)` 的 last-write-wins，它从未参与任何决策；留着就得每次写都 +1，否则这一列在说谎。已从 7 张表全部删掉。
+  **`deleted_at` 只有 `playlists` / `playlist_items` / `settings` 三张表有**：播放历史与星级评分都不做跨设备删除（见 DATA_MODEL §2.10、§2.14），删除是本机物理删除，不需要传播。
 
 - [ ] 📐 **T-E02 同步单位是实体，不是行**
   参与同步的实体（播放列表、**列表条目**、播放记录、星级评分、听歌汇总）逐条合并。曲库不同步（T-E14），所以 `tracks`/`albums`/`artists`/`track_artists` 不在这个讨论范围内。
@@ -456,7 +680,7 @@
 - [ ] 📐 **T-E03 墓碑 `deleted_at`**
   不加则删除永远无法传播：你在 PC 删了列表，同步时手机判定"我这有、你那没有 = 我更新"，推回 PC，**删除被撤销**。
 
-  **只有 `playlist_items` 需要墓碑**（列表条目、`playlists`）。曲库不同步（T-E14），所以 `tracks` 上没有这一列，用户删歌就是物理删除。
+  **需要墓碑的是 `playlists` / `playlist_items` / `settings` 三张表。** 曲库不同步（T-E14），所以 `tracks` 上没有这一列，用户删歌就是物理删除。播放历史与星级评分也不做跨设备删除（DATA_MODEL §2.10、§2.14）：历史删本机那行、对端不受影响；评分清除写 `rating = 0`。
 
 - [ ] 🧑 **T-E04 导出导入备份**（🧑 你定的方向）
   v0.3。整库快照存成一个文件，导入时整份覆盖。**先做这个是有意的**：它验证同一套表结构，但不需要解决冲突合并。
@@ -478,7 +702,7 @@
 
   有一个可以省但**不建议现在省**的地方：`uid` 用 36 字符文本，换成 16 字节 BLOB 能省一些（占全库 6%）。省得不多、代码要多写编码转换，**先不做**，记在这里备查。
 
-  ⚠️ **增量恢复的隐藏前提：删除必须靠墓碑传播。** 只拉"比我新的行"是看不到删除的——被删的行不会再被推送。所以 `deleted_at` 本身是一个时间戳，删除也是一次带时间戳的更新，这样增量拉取才能看到它。
+  ⚠️ **增量恢复的隐藏前提：需要传播删除的表必须有墓碑。** 只拉"比我新的行"是看不到删除的——被删的行不会再被推送。所以 `deleted_at` 本身是一个时间戳，删除也是一次带时间戳的更新，这样增量拉取才能看到它。本项目属于这一类的有 `playlists`、`playlist_items`、`settings`。
 
 - [ ] 📐 🧑 **T-E06 播放列表自动合并，不弹三选一**（🧑 你的想法②；三选项方案已被你自己的墓碑想法取代）
   你最初说冲突时给覆盖 / 不覆盖 / 增量融合三个选项。**加了条目墓碑之后，这个方案被推翻了**——合并变成确定性的，不需要用户裁决用哪一份。
@@ -598,7 +822,7 @@
   **安全水位：加，但单设备时不设限。** 有对端设备时只清 `deleted_at < min(所有设备 last_sync_at)` 的墓碑（实测这样清完再同步，被删的 B 不会回来）；没有任何对端设备时直接全清——本来就不存在"对端有 B"的情况，全清是安全的，而且用户点按钮看到"清了 0 条"只会以为功能坏了。二次确认和逻辑正确是两件事，两个都要。
 
 - [ ] 📐 **T-E11 墓碑自动回收**
-  `deleted_at` 早于 90 天、且所有已知设备都已同步过该时间点的墓碑，物理删除。不需要用户干预，和 T-E10 的手动按钮是两回事。读 `devices.last_sync_at`。
+  `deleted_at` 早于 90 天、且所有已知设备都已同步过该时间点的墓碑，物理删除（`playlists` / `playlist_items` / `settings` 三张表）。不需要用户干预，和 T-E10 的手动按钮是两回事。读 `devices.last_sync_at`。
 
 - [ ] **T-E12 WebDAV 双向同步**
   v0.6。复杂度最高，等两端都稳定后再做。
@@ -814,6 +1038,17 @@
   2026-11-25 定案。选 Compose 而不是传统 XML View 的理由：状态驱动、和"数据层 → UI 状态"的模型天然契合、Material 3 是官方参考实现（深色模式、字体缩放几乎免费）。代价是 APK 多 1–2 MB、首次编译稍慢。
   **硬性约束**：Android 15 起对 targetSdk 35 的应用强制 edge-to-edge（内容延伸到状态栏与手势条之下），SafeArea 不是可选项，必须从一开始按"沉浸式 + 安全区避让"设计。
 
+- [x] **T-H14 第三方依赖的取舍原则**
+  定案：**"用成熟方案做我不用重造的部分，把精力放在没人替我做的部分"**，而不是"什么都要找现成的"。判断标准、依赖清单（含许可证与"为什么不选别的"）、体积预算、引入新依赖的流程，全部在 [DEPENDENCIES.md](DEPENDENCIES.md)。
+  两条最容易踩的：①**uchardet 是三许可，必须显式取 LGPL-2.1+ 分支，不能取 MPL-1.1**（后者与 GPL-3.0 不相容）；②**FFmpeg 必须自编译成音频专用版**（2–3 MB vs 完整构建 134 MB），MSYS2 大包只能用于开发期。
+
+- [x] **T-H15 FFmpeg 构建策略：开发期用大包，发布前换成自编译**
+  两次构建二选一，**不能同进程混用**（符号冲突、全局状态冲突）：CMake 用 `MP3_FFMPEG_ROOT` 切换，major 版本必须对齐。开发阶段先装 MSYS2 的 `mingw-w64-ucrt-x86_64-ffmpeg`，等 v0.1 出声后再自编译音频专用版做 A/B 比对。Android 侧交叉编译留到 v0.4。
+  **2026-11-28 完成 Windows 侧自编译**（FFmpeg 9.1，与 MSYS2 发行版同一 major 版本）：4 个 DLL 合计 **2,067,548 B（2.07 MB）**，对比 MSYS2 完整版 26,026,766 B，减少 92%。配置与逐 DLL 体积见 [DEPENDENCIES.md](DEPENDENCIES.md) §6。落地三件事：①`core/CMakeLists.txt` 实现 `MP3_FFMPEG_ROOT`（不设时走 pkg-config 系统版）；②根 `CMakeLists.txt` 在设了该变量时把 `bin/*.dll` 拷到构建产物目录，否则只能靠 MSYS2 的 PATH 才跑得起来；③产物放 `third_party/ffmpeg-audio/win64/`（`bin`/`lib`/`include`，5.0 MB）。
+  **验证**：`ctest` 9/9 通过；用 `mp3::create_decoder()` 跑 16 个文件（11 种编码：flac / mp3 / vorbis / opus / aac / alac / pcm_s16le / pcm_s16be / wavpack / tta / wmav2）15 个成功，帧数与完整版逐一相同；无损/整数格式（FLAC、ALAC、WAV、AIFF、WavPack、TTA）与完整版**逐位一致**，有损/浮点格式差异在 ULP 级（最大约 2.5e-07 相对峰值，-120 dB 以下）。剩下 1 个失败的是仓库里那首真实 FLAC（见下方"解码器健壮性"）。
+  **踩到的坑**：①`--disable-postproc` 在 9.1 已不存在，会直接报未知选项；②out-of-tree 构建必失败——`mingw32-make` 是原生 Windows 程序，读不懂生成的 Makefile 里的 MSYS 路径，必须 in-tree；③MSYS2 没装 diffutils，configure 的 `cp_if_changed()` 反复报 `cmp: 未找到命令`，把 Git 的 `usr/bin` 加进 PATH 即可；④MSYS 登录 shell 的 `TMP` 是 `/tmp`，gcc 会当成 `C:\Windows\`，要 `export TMPDIR=<Windows 风格路径>`；⑤`mingw32-make install | tail` 会因 SIGPIPE 杀掉 make，导致头文件一个都没装——多步构建操作不能接管道。
+  **`.dff` 的缺口**：FFmpeg 9.1 没有 DSDIFF（`.dff`）解复用器（只有 `.dsf`），所以 `dff` 已从 `core/src/decoder.cpp` 的扩展名列表移除（现 20 项），格式适配见「未定」。
+
 - [x] **T-H16 视觉规格：统一设计语言、底部导航、动态取色默认关**（🧑 你定的三条）
   2026-11-25 定案，是 UI 层的宪法，写界面前先回来对一次。完整论证见 [ARCHITECTURE.md](ARCHITECTURE.md) §9。
   **① 统一设计语言（方案 A）**：两端是同一个 App，不是"各自像本地应用"。Android 用 Material 3、Windows 用 Qt Quick 的 Material 风格向**同一份规格**对齐，不用 Fluent。理由：同产品同用户同数据 + 一个人维护，两套规格迟早分叉，后续返工比一开始就统一贵。代价是有意接受的——Windows 用户会觉得"不太像 Windows 程序"。唯一允许的平台差异是**交互惯例**（右键 vs 长按）与**窗口形态**（桌面多列/侧栏，手机单列），视觉语言必须一致。
@@ -822,12 +1057,6 @@
   **② 导航**：手机用 Material 3 `NavigationBar`（四个入口：库/播放/搜索/设置，80dp），桌面改成左侧常驻侧栏，**信息架构相同、容器不同**，换设备不用重学。
   **③ 动态取色（Material You）默认关闭**：主色随壁纸变不可接受（品牌色 + 专辑封面本身又是配色源）。设置项 `ui.dynamic_color`，`device` 作用域（壁纸是设备相关的）。开启后动态取色覆盖主色，但**强调色与语义色仍由我们控制**，避免"危险按钮变成绿色"。
 
-- [x] **T-H14 第三方依赖的取舍原则**
-  定案：**"用成熟方案做我不用重造的部分，把精力放在没人替我做的部分"**，而不是"什么都要找现成的"。判断标准、依赖清单（含许可证与"为什么不选别的"）、体积预算、引入新依赖的流程，全部在 [DEPENDENCIES.md](DEPENDENCIES.md)。
-  两条最容易踩的：①**uchardet 是三许可，必须显式取 LGPL-2.1+ 分支，不能取 MPL-1.1**（后者与 GPL-3.0 不相容）；②**FFmpeg 必须自编译成音频专用版**（2–3 MB vs 完整构建 134 MB），MSYS2 大包只能用于开发期。
-
-- [ ] 📐 **T-H15 FFmpeg 构建策略：开发期用大包，发布前换成自编译**
-  两次构建二选一，**不能同进程混用**（符号冲突、全局状态冲突）：CMake 用 `MP3_FFMPEG_ROOT` 切换，major 版本必须对齐。开发阶段先装 MSYS2 的 `mingw-w64-ucrt-x86_64-ffmpeg`，等 v0.1 出声后再自编译音频专用版（`--disable-everything --disable-gpl --disable-network --disable-encoders --disable-video --enable-small` + 音频解码器白名单）做 A/B 比对。Android 侧交叉编译留到 v0.4。
 ---
 
 ## I. 明确不做
@@ -837,6 +1066,15 @@
 | 不做 | 为什么 |
 | --- | --- |
 | 歌曲文件本体同步 | 用户的音乐库动辄几十 GB，同步文件是网盘的事，不是播放器的职责。同步的是"哪个列表里有哪首歌"，不是歌本身 |
+
+---
+
+## 未定
+
+**已经有结论的先写进上面的条目，这里只放确实还没定的。**
+
+- **`.dff`（DSDIFF）格式适配。** 2026-11-29 从 `core/src/decoder.cpp` 的扩展名列表里去掉（FFmpeg 9.1 没有 DSDIFF 解复用器，只有 `.dsf`，`libavformat/allformats.c` 里只有 `ff_dsf_demuxer`）。要支持需要自己写解复用器（DSDIFF 结构简单：`FRM8` 容器 + `DSD ` 块 + `PROP`/`SND ` 块，音频是 1-bit DSD 字节流）或找一个第三方实现，再把 `dsd_*` 解码器接上。`.dsf` 目前可用，所以缺的只是 DSDIFF 这一个容器。
+- **休眠后内存从 130 MB 降到 90 MB 是怎么回事。** 2026-11-27 实测报告：电脑休眠再唤醒后，进程内存先是约 130 MB，随后降到 90 MB。没查。休眠会触发 Windows 的内存压缩与工作集修剪，也可能只是场景图/纹理重建后没再收缩回去，两种情况对用户的影响完全不同（前者正常，后者是浪费），目前没有数据能区分。原计划的测法：让用户真机休眠一次，我在前后各采样私有工作集。
 
 ---
 
@@ -891,3 +1129,31 @@
 | 2026-11-25 | **视觉规格三条定案**（T-H16）：①统一设计语言——两端是同一个 App，Windows 用 Qt 的 Material 风格向同一份规格对齐而不用 Fluent，代价是有意接受"不太像 Windows 程序"；②导航手机用底部 `NavigationBar`、桌面用左侧常驻侧栏，信息架构相同容器不同；③动态取色（Material You）**默认关闭**、设置里可开（`ui.dynamic_color`，`device` 作用域），开启后只覆盖主色、强调色与语义色仍由我们控制。Android 15 起 edge-to-edge 强制，SafeArea 不可选 |
 | 2026-11-25 | **为何不走"Windows 用 Fluent"**（T-H16 ① 补证）：查 Qt 6.12 文档确认 FluentWinUI3 风格（Qt 6.8 起）仍在开发中，`StackView`/`SplitView`/`Drawer`/`SwipeView`/`SwipeDelegate`/`TreeViewDelegate`/`Tumbler` 等明确未支持、会回落 Fusion；播放器必然用 `StackView` 与 `SplitView`，所以选 Fluent 等于做出一半 WinUI3 一半 Fusion 的拼接界面。同时补**两条对 Windows 的让步**：a) Windows 用 Material **Dense 变体**（密度按输入设备调，手机 48dp / 桌面 32dp 级）；b) **标题栏与窗口边框走原生**，不纳入视觉规格一致范围（属操作系统容器而非应用内视觉） |
 | 2026-11-25 | **DSD 方案定案**：Windows 走 DoP、Android 只转 PCM，原生 DSD 不做（[DEPENDENCIES.md](DEPENDENCIES.md) 与本条同源）。DSD 用户群极小、文件极大，不值得为它开一个大坑 |
+| 2026-11-26 | **v0.1「最小可听」实现完成**：工具链装上（MSYS2 的 FFmpeg 9.1 / Qt 6.12 / TagLib 2.3.2 / SQLite 3.54.1 / Ninja），CMake 首次真实 configure 通过（T-A06），FFmpeg 解码后端（T-B04）、miniaudio 输出后端（T-B05，共享/独占/位精确三档）、Core 层 `Player`（T-B18）、Qt Quick 最小界面（T-B19）全部落地。`ctest` 三套测试全绿，Windows 上真实出声，`underruns=0` |
+| 2026-11-26 | **miniaudio 适配层补掉三处语义差距**：①它会在后端静默重采样，所以 `Shared`/`BitPerfect` 必须在 `ma_device_init` 之后比对 `internalSampleRate`/`internalChannels`/`internalFormat`，不一致就拆掉设备并报错；②`BitPerfect` 靠"采样率/格式/声道全传 0，让 miniaudio 挑设备原生几何"实现——这是唯一能做到零转换的方式（WASAPI 独占永远用设备原生采样率，请求的 44.1k 会被静默忽略，实测六种请求只有设备原生几何能做到 EXACT）；③`flush()` 无对应 API，用 `stop(); start()` 近似（WASAPI 的 `IAudioClient::Reset()` 本就会丢弃未播帧） |
+| 2026-11-26 | **修掉两个自己写出来的真 bug**：①`Player::open()` 先起解码线程再预填充，导致两个线程同时读写同一个 `Decoder` → 段错误，拆成 `prefill()`/`fill_at_least()` 后修复；②FFmpeg 解码器用 `file->pts` 推播放位置，MP3 首帧 pts=1105（编码器延迟）让进度条一开始就跳，改为按解码帧数累加。另补 `drain_resampler()` —— 不冲洗重采样器时每个文件结尾少几毫秒（2.000 s 只出 95983/96000 帧） |
+| 2026-11-26 | **走带控件与新测试**：音量（T-B20，`gain.h`/`gain.cpp` + `Player::volume/set_volume`，跨一个设备块线性渐变防咔哒；U8 静音是 128、s32 用 double 舍入、增益 1.0 时直接返回保持逐位一致）、播放队列（T-B21，`play_queue.h`/`play_queue.cpp`，洗牌一次生成顺序并保存）、上一首/下一首/随机/循环接入 `PlayerController`、记忆上次状态（T-B11）。新增测试 `core.gain`（31 项断言）、`core.queue`（52 项断言），`ctest` 从 4 套变 6 套全绿 |
+| 2026-11-26 | **"播完"与"暂停"必须分开判**（T-B21 的实现细节）：`poll()` 先记 `was_playing`，核心回收 EOS 后只有"从 playing 变 not playing 且位置已到总时长 0.25 s 以内"才算播完；用户暂停时把 `awaiting_advance_` 置 false。少了这条，在结尾附近暂停就会被当成播完而自动跳下一首。探针第一版正是因为这个假象判成失败（当时循环设成了单曲） |
+| 2026-11-26 | **底栏在 620 px 宽度下重排**：新增五个控件后最小窗口放不下，按固定优先级退让——先隐藏音量滑块（<900 px），再隐藏队列位置（<760 px），再隐藏采样率那行（<760 px），然后间距从 14 收到 10/6，最后才让进度条从 140 收到 90 px；标题列始终保底 130 px，因为"看不到在放哪首歌"比"少一个音量条"更糟。另两处：循环单曲的角标从居中改到右下角（居中会压在循环箭头上像一块污渍）、音量标签用「音量」两个字而不是喇叭字形（喇叭码位 U+1F507..U+1F50A 不在 `Segoe UI Symbol` 里，实测会回退到 `Segoe UI Emoji`，正是要靠显式字体族避免的 48 MB 回退） |
+| 2026-11-26 | **解码结果与 ffmpeg 逐位一致**：把 `Player` 解出的裸 f32 与 `ffmpeg -f f32le` 输出比对，mp3 / AAC / Vorbis / FLAC 四种格式、含 22.05k→48k 与 96k→48k 重采样、含单声道上混，六组 `max_abs_diff=0.00000000`、`rms_diff=0.00000000`。这条比"能出声"更有价值：它说明重采样与声道映射实现是对的，不是恰好听起来对 |
+| 2026-11-26 | **v0.2 起步：元数据读取完成**（T-B07）。读标题、艺术家、专辑艺术家、专辑、流派、年份、音轨号、碟号 + 采样率/声道/码率/时长，封面单独按需取（`read_cover()`）。四个实现要点：①**封面不做 `TrackMetadata` 的成员** —— 一张封面 18–42 KB，一万首会白占几百 MB，而几乎没人会看全部行的封面；②Windows 上 `TagLib::FileName` 是 class（内部 `const std::wstring`），`char*` 那支走 ANSI 码页，**UTF-8 路径必失败**（实测 `isNull()==1` + stderr `TagLib: Could not open file`），必须自己转 UTF-16；③`FileName` 既不可默认构造也不可赋值，只能让函数返回临时对象；④读标签实测 0.06–0.07 ms，所以在 GUI 线程同步读，不另开线程（开线程只换来生命周期问题） |
+| 2026-11-26 | **单曲封面显示**（T-B08 的一部分，不打勾）：`CoverProvider` 是 `QQuickImageProvider`，解码时用 `QImageReader::setScaledSize` 让 JPEG 按 DCT 因子直接缩到 512 px，避免全解 36 MB。坑：`QImageReader` 没有 `QByteArray` 重载，而 `QByteArray` 能隐式转 `QString`，于是 `QImageReader reader(bytes)` 会静默选中**文件名**构造函数去打开一串二进制垃圾路径（报 `File not found`），必须用 `QBuffer` 包一层。T-B08 的本体（曲库网格缩略图缓存）仍未做 |
+| 2026-11-26 | **界面显示真实标签与封面，并修掉一处布局裁剪**：主界面从"显示文件名"变成"封面 + 标题 + 艺术家 · 专辑"。原来的 220 px 固定封面方块 + 两行文字在**最小窗口（620×420）下会把专辑行挤出可视区、被底部播放条裁掉**，改为封面尺寸随可用高度在 120–220 之间收缩。另：`hasCover` 属性让 QML 在无封面时**不请求** image provider，否则每帧刷新都会打一条 `QML QQuickImage: Failed to get image from provider` 噪音 |
+| 2026-11-27 | **修掉"音频被吃掉"的严重缺陷**（T-B22）：`FrameRing::write()` 是部分写语义，两处调用都忽略了返回值，环满时把没写进去的帧直接丢弃。MP3 解码粒度 1254 帧 vs 设备块 480 帧，不整除 → 环几乎总是接近满 → 这是常见路径而非边界。症状：10 s 文件 6.2 s 播完（丢 3.76 s），且 30 ms 周期相位断裂，听感是加速 + 破音。修法是加 carry 缓冲保留余量，并让 `poll()` 在 carry 未清空时不报 EOS。**单测全绿也没发现，因为没有测试量墙钟 vs 内容长度** —— 新增 `core.playback` 补上这个洞（1 秒文件播放时间比必须在 0.90–1.10，音量取 0.001 而非 0，否则走静音分支永远到不了 EOS） |
+| 2026-11-27 | **修掉每次启动都报的 QML 错误**：`Main.qml` 的 `positionIsOnSomeScreen()` 读 `screen.availableGeometry`，但 QML 的 Screen 对象**根本没有这个属性**（实测 `availableGeometry: undefined`，`Object.keys` 里只有 `virtualX`/`virtualY`/`desktopAvailableWidth`/`desktopAvailableHeight`），于是每次启动打一条 `TypeError: Cannot read property 'x' of undefined`。改用 `virtualX + desktopAvailableWidth` 并在属性缺失时跳过该屏 |
+| 2026-11-27 | **播放列表落地**（T-B23）：Core `PlaylistStore`（SQLite，表结构照 DATA_MODEL §2.7 建，v0.3 不用改表）+ App `PlaylistController`（两个 `QAbstractListModel`）+ `PlaylistPanel.qml` 侧栏。五个要点：①**路径放设备私有侧表** `playlist_item_sources`，不进参与同步的条目行（两机路径必然不同，进了同步行会被对端覆盖）；②稀疏 `order_key`（间隔 1024），移动是单次 UPDATE；③每次改动整体重查 SQLite，不做增量维护；④拖拽两步手势，松手才提交；⑤列表点一行用 `playWithQueue(paths, index)`，不把整个目录设成队列。另：窄窗（<760 px）侧栏改浮层并首次自动收起，因为底栏硬下限约 470 px，硬挤会把进度条推出右边界。`ctest` 8/8 |
+| 2026-11-27 | **量了封面缩略图缓存的真实代价**（T-B08，仍不打勾）：500×500 封面的冷路径（取 PICTURE 128 µs + 缩到 128 589 µs）共 734 µs，读现成缩略图 168 µs，只差 4 倍、一百张 73 vs 17 ms 都够用；**但 3000×3000 JPEG 单张 4.3 ms、2000×2000 PNG 单张 34 ms**（PNG 没有 DCT 缩放，`setScaledSize` 完全帮不上忙，必须全解再缩），一百张就是 430 ms / 3.4 秒——这才是这条待办的理由。结论：v0.3 曲库网格落地时再做，缓存键用 `tracks.fingerprint` |
+| 2026-11-27 | **设备变更改用系统广播**（T-B24，删掉心跳）：`core/src/backend/miniaudio/ma_output.cpp` 新增 `EndpointWatcher`（`IMMNotificationClient`），订阅 `OnDefaultDeviceChanged`/`OnDeviceStateChanged`/`OnDeviceRemoved`，只监听 `eRender`+`eConsole`（miniaudio 打开流的 role 恒为 `ma_eConsole`），并先与"当前实际绑定的端点 id"比对。Core 新增 `AudioOutput::can_detect_device_changes()` 与 `Player::can_detect_device_changes()`。**为什么必须自己监听**：miniaudio 的 `ma_device_stop__wasapi_nolock()` 直接 `return MA_SUCCESS` 不发 `stopped`，`ma_device_reroute__wasapi()` 失败时只打日志不发 `rerouted`，所以拔耳机对上层完全静默。**为什么删心跳**：心跳只能发现"帧数不动"，发现不了"设备换了但流还活着"（用户报的正是重插耳机后仍走扬声器），且调用方 1 ms 轮询时会误报把好设备拆掉 |
+| 2026-11-27 | **修掉设备监听的并发缺陷**（T-B24 的一部分）：①`device_changed_` 是 `std::function`，会被 COM 工作线程、音频线程与 GUI 线程同时读写 —— `set_device_changed_callback()` 与两处调用点现在都经 `callback_mutex_` 复制后**释放锁再调用**（持锁调用会在回调重入时死锁）；②`EndpointWatcher::stop()` 里 `UnregisterEndpointNotificationCallback()` **不会等待已在执行的回调**，而该回调解引用 `this` —— 加 `callbacks_in_flight_` 计数并最多等 500 ms（卡死的 COM 线程不能挂住程序退出）。新增测试 `test_device_change_wiring()`：Null 后端不得谎称能检测、真设备装回调后静置 300 ms 必须零次触发、清空回调必须安全 |
+| 2026-11-27 | **播放队列跨重启保留 + 侧栏队列页**（T-B25）：Core 新增 `PlayQueueStore`（存进同一个 `playlists.db`，单事务整体重写、当前曲按 uid 记），`PlayQueue` 条目带上 `QueueOrigin` 与显示缓存；App 新增 `QueueListModel` + `QueuePanel.qml`，侧栏改成「播放列表 / 播放队列」两页签，队列条目缺失文件时变灰不播，右键提供「下一首播放」与「添加到播放队列」。**四处真缺陷是这一轮修掉的**：①重启后队列有内容但中间写着「尚未打开文件」（`loadQueueFromStore()` 只恢复了队列没恢复标签）；②重启后封面是空方块（队列恢复跑在 `setCoverProvider()` 之前，新增 `metadata_path_` 让 provider 晚到时重读）；③空队列时提示文案被 `ListView` 挤到面板底部；④`make_queue_entry()` 用 `has_tags()` 做门，导致无标签的裸 WAV 时长永远是 0（音频属性来自容器头，与有没有标签无关）。另：**数据库目录可写性不能用 `QDir::mkpath()` 判断**——它对「已存在但不可写」的目录仍返回成功，而 SQLite 要在库旁边建 `-wal`/`-shm`，`app_storage.cpp` 改为真建临时文件再删。`ctest` 从 8 套变 9 套（新增 `core.queue_store`），另用无窗口探针跑 21 项断言验证 |
+| 2026-11-27 | **移除「打开文件」按钮与拖放**：音频入口只剩侧栏一处。原来 `openFile()` 会把单个文件变成它所在文件夹的队列，界面上又有一个「打开文件」按钮和一个 `DropArea`，等于第二个看不见的「我在听什么」——用户从侧栏看队列、从按钮开文件，两边的队列语义会打架。命令行参数**保留**（开发与验证的最快入口，探针和截图脚本都依赖它），并在「未定」一节记下何时收窄或删除。播放列表自带的 `FileDialog` 不受影响，那是往列表里加歌，不是开文件 |
+| 2026-11-28 | **字体引擎换成 FreeType**（T-B26）：队列到 1000 行时内存涨到 68 MB，逐项排除后定位到字体引擎而不是队列。DirectWrite 下控件遇到自己字体没有的字形时会扫描并注册整个字体目录——**一个 `U+266F` 就 +18 MB、+400 句柄、多注册 217 个字体族**，1 行和 1000 行代价一样。触发码位实测为 ♯/∀/罗马数字/emoji，`☆ △ π é` 不触发。改 FreeType 后 1000 行 68.7 → 48.0 MB、5000 行 69.2 → 52.0 MB、20000 行 80.1 → 63.7 MB，对照截图（含 emoji 与中文）无差异。落地在 `main.cpp` 的 `configure_font_engine()`，必须在 `QGuiApplication` 之前 `qputenv`。**留了切回 DirectWrite 的逃生口**：`MP3_FONT_ENGINE` 环境变量 > 已显式指定的 `QT_QPA_PLATFORM` > 设置键 `ui/font_engine` > 默认 freetype；设置界面暴露它记为 T-B27。试过更差的方案已回滚：单个 Label 指定族（其他控件仍扫描）、全局 `setFont().setFamilies()`（Material 各控件自己设 font，实测反而涨到 66.9 MB）、`Noto Sans SC`（有效但非所有 Windows 都有）。1240/1530/1810/2000 四宽度截图核对布局未变 |
+| 2026-11-28 | **修掉队列 20000 行加载失败**：`PlayQueueStore::load()` 的 `ORDER BY q.position` 没有索引，SQLite 会建临时排序文件；临时目录不可用时整条查询失败，报的是误导性的 `unable to open database file`，队列直接变空且无任何提示。在 schema 里加 `CREATE INDEX IF NOT EXISTS idx_play_queue_position ON play_queue(position)`，修后 20000 行正常加载、工具栏计数显示「队列 20000」。教训：`ORDER BY` 无索引的临时文件依赖会伪装成"数据库打不开" |
+| 2026-11-28 | **加歌改成从队列/列表多选添加，并按路径判重**（T-B23 补）：删掉「添加」按钮与 `FileDialog addDialog`，`addUrls()`/`expandUrl()`/`describe_file()` 一并删除，入口只剩队列页与播放列表页的右键「添加到播放列表」（`addQueueRows`/`addItemRows`，目标用 uid 寻址）。Core 新增 `PlaylistStore::add_items()` + `AddItemsResult{added, duplicate, no_path}`：先一次 SELECT 出全部现有路径进 `unordered_set`，逐条判重，整批单事务；结果拼成「已添加 N 条，跳过：已存在 N 条，N 条没有文件路径」，不静默跳过。**判重按路径不按指纹**（读指纹要读文件，而「同一首歌」在这里只意味着同一个文件）。**路径在控制器里归一化**：`appendItems()` 先 `QFileInfo::absoluteFilePath()`，否则相对路径与绝对路径会让同一文件进两次（实测出现过）。多选用 `selectedRows` + `lastClickedRow`，Ctrl 切换/Shift 范围，`onModelReset` 与 `onCurrentChanged` 时清空选区。`core/tests/playlist_test.cpp` 新增 `test_add_items_dedup()`（批内重复与已存在同一集合判定，故第二次全量重加报 duplicate=3）；无窗口探针 31 项断言全过，`ctest` 9/9 |
+| 2026-11-28 | **曲库成为唯一的标签来源，加歌入口收敛到曲库**（新增 T-C13，设计已定、随 v0.3 曲库一起实现）：现在标签存两份——`playlist_items.ref_title/ref_artist/ref_album/ref_duration_ms` 与 `play_queue_sources.title/artist/album/duration_ms`，同一首歌在两处显示不一致（实测从队列拷进列表时专辑名丢失），改一次标签要改两处。改为列表与队列都不存标签，只登记 `track_id`，显示时读 `tracks`。配套九条规则：列表→列表用**复制**不用引用（被引用的列表没同步到本机时引用悬空）；队列↔列表互拷先回曲库取曲目再复制；登记找不到时**失败并提示「曲库无相应条目！」**；`ref_*` 保留作**同步兜底**（对端没有这条文件时显示歌名而非空白，曲库不同步见 T-E14）；指纹是跨设备重新登记的手段，但 `ref_fingerprint` 现在全是 NULL，要等 v0.3 扫描器。**`register_file()` 不再对"任何进入应用的文件"执行**，只在加入播放队列/播放列表时登记；建表按 DATA_MODEL §2.2–2.5 一次建全不建简化版；`play_queue_sources` 的四个标签列删除，v0.2 已建表需迁移。**命令行添加歌曲功能并入本条一并删除**（原先记在「未定」，入口收敛后这个例外没有存在理由）。总览 100 → 101 条 |
+| 2026-11-28 | **DATA_MODEL 落实标签单一来源**：新增 §2.5.1（登记：一个文件如何变成一条曲目）、§2.7.1（标签只有一个来源：曲库）；`playlist_items.track_id` 与 `ref_*` 的定位写清（登记 vs 同步兜底）；`play_queue` 补 `uid` 列与 `play_queue_meta` 表（实现时补的、文档原先漏了），`play_queue_sources` 改为按条目 `uid` 外键关联；§9 已定表补六行、修掉与「删命令行打开」冲突的「曲库真源」行；§8 表清单补两张侧表与 `play_queue_meta`。校验：19/19 SQL 块在真实 SQLite 通过（22 表 20 索引）。 |
+| 2026-11-28 | **按外部锐评改六处，四项定案**：①指纹公式改为"对已定位的音频区间取头尾 256 KiB"，加四种容器（MP3/FLAC/MP4/OGG）的区间定位表与其余 17 种退化说明，附封面改变指纹的实测（FLAC 加 650 KB 封面：按文件头尾 `2e09e0f106868177`，按音频区间 `56b23897fc56b5cb` 不变；M4A 同理）；②`revision` 从 7 张表全部删除（LWW 从不用它）；③`play_history.deleted_at` 删除，播放历史不支持跨设备删除，本机物理删；④`track_ratings.deleted_at` 删除，清除评分用 `rating = 0`；⑤`devices` 改为不同步（`last_sync_at`/`last_error` 是本机观测值，同步会互相覆盖），§7 墓碑水位补语义；⑥`playlist_item_sources` 的 CASCADE 措辞改准（软删期间保留，墓碑物理清理时才级联）。连带 §9 补五行、`deleted_at` 表述统一为"三张表有墓碑"（`playlists`/`playlist_items`/`settings`），TODOLIST 的 T-C04/T-C07/T-E01/T-E03/T-E05/T-E11 同步。19/19 SQL 通过。 |
+| 2026-11-28 | **FFmpeg 自编译音频专用版落地**（T-H15 完成，新增 T-B28）：FFmpeg 9.1 自编译，4 个 DLL 合计 **2,067,548 B（2.07 MB）**，对比 MSYS2 完整版 26,026,766 B 减少 92%。配置见 [DEPENDENCIES.md](DEPENDENCIES.md) §6（`--disable-everything` + 15 个解复用器 + 11 类音频解码器 + 仅 `file` 协议 + `--disable-x86asm` 免装 nasm）。产物放 `third_party/ffmpeg-audio/win64/`（5.0 MB）。CMake 实现 `MP3_FFMPEG_ROOT` 切换（不设时走 pkg-config），设了就由根 CMakeLists 把 `bin/*.dll` 拷到构建产物目录。验证：`ctest` 9/9；用 `mp3::create_decoder()` 跑 11 种编码 15 个文件全部成功且帧数与完整版逐一相同；无损/整数格式逐位一致，有损格式差异在 ULP 级（约 -120 dB）。踩坑五条记进 T-H15（`--disable-postproc` 已不存在、必须 in-tree 构建、缺 diffutils、`TMPDIR` 要 Windows 路径、`make install` 接 `tail` 会 SIGPIPE 杀掉 make 导致头文件一个没装）。同时发现两个真问题：**①`.dff` 打不开**——FFmpeg 9.1 没有 DSDIFF 解复用器，T-B06 的 21 项扩展名里这一项是空头承诺；**②单个坏帧会中断整首播放**——`test_music/Bandari - Snowdreams.flac` 解完 12,940,146 帧后遇到尾部 33 字节残包报 `Invalid data found`，而 `ffmpeg -i ... -f null -` 对同一文件只当警告跳过（退出码 0、输出完整），我们的 `decode_some()` 把它当致命错误、`read_once_into_ring()` 直接置 `eof_`，结果是听到最后 0.1 秒突然中断。修复方案待讨论，记为 T-B28。总览 101 → 102 条 |
+| 2026-11-29 | **T-B28 解码器容错落地**（方案 A：跳过坏包、不 flush、连续 32 次才判错）：改 `core/src/backend/ffmpeg/ffmpeg_decoder.cpp` 的 `decode_some()` 两处错误分支，新增 `kMaxConsecutiveDecodeErrors = 32` 与 `consecutive_errors_`（拿到帧即清零），`close()`/`seek()` 复位。**不调 `avcodec_flush_buffers()` 的理由是实测**：AAC 这类有跨帧重叠相加状态的编码，flush 后在接缝产生 2048 样本、最大差 0.129（约 -18 dBFS）的突变，是可听的咔嗒；FLAC/ALAC/TTA/WavPack 不受影响；ffmpeg CLI 自己也不 flush。**上限的理由**：半坏文件会产生几百次连续失败，无上限就空转并播出噪音，实测半坏 22 MB FLAC 在 18 块后报错。新增回归测试 `test_damaged_packet_does_not_end_track()`，fixture 内嵌在 `core/tests/test_flac.h`（1310 s / 100 Hz FLAC 剥 PADDING 后 1758 B、128 帧），改前会在第 24 帧停住。验证：真实坏文件现在解出全部 12,940,146 帧并正常结束，干净 FLAC/MP3 无回归，`ctest` 9/9。总览 30/42/30 → 31/41/30（102 条不变） |
+| 2026-11-29 | **曲库核心落地，播放列表与播放队列接入曲库**（T-C13 完成前半，新增 T-C14）：新增 `core/include/mp3/library.h` + `core/src/library.cpp`（`LibraryStore`，建 `artists`/`albums`/`tracks`/`track_files`/`track_artists`/`tracks_search` 六张表），`register_file()` 两步——命中 `track_files.file_path` 直接返回、不读盘；否则算指纹 → 读标签 → 按需建 artists/albums → 插 tracks + `track_artists` + `tracks_search` → 插/更新 `track_files`，整段一个事务。schema 抽到 `core/src/library_schema.h`，三个 store 共用一个库文件、谁先开都跑同一段 SQL。播放列表：`playlist_items.track_id` 加 `REFERENCES tracks(id) ON DELETE SET NULL`，`list_items()` 改 `LEFT JOIN tracks/artists/albums` 读标签并以 `COALESCE(t.title, i.ref_title, '')` 退回 `ref_*` 兜底（LEFT 而非 INNER，保证本机没有这首时条目不消失）；`add_item` 无路径直接失败，`add_items` 先廉价过滤再逐个登记、失败计入新增的 `AddItemsResult::unregistered` 并跳过。**登记必须在调用方 `BEGIN IMMEDIATE` 之前**——library 是同一库文件的第二个连接，事务内登记会阻塞在自己的锁上直到 busy timeout。播放队列：`play_queue.track_id` 改为**可空** `ON DELETE SET NULL`（早期写的 `NOT NULL` + `CASCADE` 会让文件被移走的旧条目从队列里消失），`play_queue_sources` 只留 `(entry_uid, path)`，旧库走 `migrate()`（`PRAGMA foreign_keys` 不能在事务内改，所以关外键 → 建新表搬数据 → DROP + RENAME → 提交 → 恢复外键）；`load()` 对 `track_id` 为空的旧条目调 `register_file()` 重新登记并写回，新增 `describe()` 供调用方建条目（标签只从曲库来）。应用层：`make_queue_entry()` 不再自己 `read_metadata`，改走 `describe()`（store 没开时降级为无标签条目）；`queue_model.cpp` 的 `missing` 改为 `track_id == 0` 或 `!exists(path)`；`addQueueRows()` 只传路径；`main.cpp` 删掉命令行打开文件的整段解析与 `openInitialFile()`（T-C13 规则 9）。配套底层：`fs_util` 加 `file_stat()`（不打开文件拿 `(size, mtime_ms)`）、`text_normalize`（utf8proc NFC/NFKC/casefold + 20902 字拼音表 411 音节）、`sha256`（自带实现，让曲库能无 FFmpeg 编译）、`fingerprint`（容器感知音频区间 + 头尾 256 KiB；OGG 改为按 page 拼接 payload 的逻辑流取窗口，修掉了 page header 混进哈希的缺陷）。测试：新增 `core/tests/library_test.cpp`（9 组）、`text_test.cpp`（10 组，含 OGG 同音频不同 serial 同指纹），`playlist_test.cpp`/`play_queue_store_test.cpp` 改用真实 WAV fixture。`ctest` **11/11 通过**。总览 31/42/29 → 32/41/30（新增 T-C14，共 103 条） |
+| 2026-11-29 | **音乐文件夹改成"树 + 三态勾选"，新增 T-C15/T-C16**：曲库的目录配置从 `settings` 里的字符串数组 `library.folders` 改成独立表 `library_folders(path PK, checked, added_at)`，**只存显式设置过的节点**，生效状态按最长前缀匹配算；勾选/取消一个节点时清空子树内的显式设置，所以"勾选父节点 → 深层全部跟着勾选"在数据上字面成立；允许父节点取消后子节点再单独勾选。`library.scan_subfolders` 设置项随之删除（被勾选取代），`library.scan_on_start` 保留但默认关。树节点不入库、展开时现读磁盘（**包括隐藏目录**），两端组件分别是 Qt `TreeView`+`CheckBox{tristate:true}` 与 Compose `LazyColumn`+`TriStateCheckbox`，都不引第三方树库。取消勾选一个目录 = 它下面的文件标成不在场（`present=0`、`has_local_file=0`、界面灰条），`tracks` 行不删。扫描算法第 1 步改为"按勾选树枚举、遇显式取消跳过整棵子树"。新增 **T-C15**（音乐文件夹设置页：目录树 + 三态勾选 + 手动扫描，本轮不写 UI 只记规格）与 **T-C16**（设置项「清空曲库」：删曲库六张表、保留 `library_folders` 与播放列表/队列条目、二次确认、`VACUUM`）。T-C14 从 6 条重写为 15 条。DATA_MODEL 新增 §2.8.1.1，§2.8.1/§2.8.2/§8/§9 同步。总览 103 → **105** 条 |

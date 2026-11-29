@@ -6,14 +6,17 @@
 
 ## 0. 先说结论：同步需要哪些字段
 
-你问 `revision` / `updated_at` 是否必要。答案是**必要，但光有它们还不够**，而且每个字段干的活不一样：
+同步需要的字段只有三个：
 
 | 字段 | 作用 | 少它会怎样 |
 | --- | --- | --- |
 | `updated_at` | 判断"谁更新"，合并时的新旧依据 | 无法做 last-write-wins，只能整份覆盖 |
 | `updated_by` | 设备 ID，时间戳打平时的裁决者 | 两台设备同一毫秒修改时结果不确定 |
-| `revision` | 单行被修改的次数，冲突检测与调试 | 能合并但说不清"这条被改过几次" |
 | `deleted_at` | **墓碑**：记录"某条被删了" | **删除无法传播**，同步会把删掉的东西复活 |
+
+`deleted_at` 只有三张表有：`playlists`、`playlist_items`、`settings`。`play_history`、`track_ratings`、`play_stats`、`stats_hidden` 都没有——它们不做跨设备删除（§2.10、§2.14）。
+
+**`revision` 已经删掉。** 早期设计里它记"单行被修改的次数，供冲突检测"，但合并算法（§7）全程只用 `(updated_at, updated_by)` 的 last-write-wins，它从未参与任何决策——既不是 CAS 的版本号，也不是冲突判据。留着就必须每次写都 +1，否则这一列在说谎；而"这条被改过几次"这个调试需求不需要每行常驻一列。删掉省 8 字节/行和一处必须维护的状态。
 
 最后一条是新手最常踩的坑，值得单独说：**删除一行后，那行就不存在了，而同步靠"对比两边的行"工作，看不见的东西没法同步。** 于是 A 设备删了播放列表，同步时 B 设备发现"我这有、你那没有"，会当成"B 更新"把它推回去。解决办法是**软删除**：不真删，只打一个 `deleted_at` 时间戳，所有查询都过滤掉它，同步时把它当作"这行存在且已被删除"来传播。真正的物理删除要等到确认没有设备还会同步这条为止（这里定 90 天）。
 
@@ -40,21 +43,6 @@
 | 星级评分 | 同步水位与同步日志 |
 | 听歌汇总 | |
 
-最早的理由是"省流量"，这个理由是错的，实测数据摆在这里：
-
-| 数据 | 大小 |
-| --- | --- |
-| 曲库 10000 首全量推一次（JSON） | 2.36 MiB |
-| 同上，gzip 后 | **0.79 MiB** |
-| 播放历史一年的量（16000 条），gzip 后 | **1.12 MiB** |
-
-一年播放历史比整个曲库还大。真在乎流量，该省的是播放历史。
-
-**真正的理由是同不了，而且同步过去会让用户困惑：**
-
-1. **文件物理位置无法同步。** PC 的 `D:/Music/x.mp3` 在手机上不存在。同步来的 8000 条曲目在手机上全是"有记录、无文件"，曲库页面变成 8000 条灰条。
-2. **两端扫描结果互相覆盖。** 手机扫出 3000 首、PC 扫出 8000 首，合并后手机端要显示 5000 首"缺失"，每次同步都在看这个数字。
-3. **"用户主动删除"的语义崩坏。** PC 上删掉一首歌，同步过去手机也标删除，而手机本来就没这个文件；反过来手机的文件没扫到，同步到 PC 会让 PC 以为歌丢了，而 PC 上明明有。
 
 **曲库不同步，两端仍然能对齐。** 靠的是两个**纯算法算出来的值**，不是存下来的数据：
 
@@ -65,14 +53,14 @@
 
 这两个都是**函数**，不依赖同步。曲库表因此退回成一台机器上纯私有的缓存，怎么删怎么重建都不会影响另一端。
 
-**曲库表因此可以简化**：没有 `updated_at` / `updated_by` / `revision` / `deleted_at`，用户删歌就是物理 `DELETE`。少掉的四列和四个索引，换来的是曲库导入导出、重建、修复逻辑全部变成单机问题。
+**曲库表因此可以简化**：没有 `updated_at` / `updated_by` / `deleted_at`，用户删歌就是物理 `DELETE`。少掉的三列和三个索引，换来的是曲库导入导出、重建、修复逻辑全部变成单机问题。
 
 ---
 
 ## 1. 三条通用规则
 
 **规则一：同步的单位是「实体」，不是「行」。**
-`playlists`、`playlist_items`、`settings`、`play_history`、`track_ratings`、`play_stats`（后两张见 §2.10、§2.14）是实体，各有自己的 `uid` 或稳定键和完整同步字段，**逐条合并**。
+`playlists`、`playlist_items`、`settings`、`play_history`、`track_ratings`、`play_stats`（后两张见 §2.10、§2.14）是实体，各有自己的 `uid` 或稳定键和同步字段，**逐条合并**。其中 `playlists` / `playlist_items` / `settings` 带 `deleted_at`（需要传播删除），`play_history` / `track_ratings` / `play_stats` / `stats_hidden` 不带（不做跨设备删除，§2.10、§2.14）。
 
 **曲库表（`artists` / `albums` / `tracks` / `track_files` / `track_artists` / `tracks_search`）不参与同步**（§0.1），所以它们既没有 `uid` 也没有同步字段，互相之间是普通外键关系。
 
@@ -104,13 +92,14 @@ CREATE TABLE meta (
 -- 'schema_version' -> '1'
 -- 'device_id'      -> 本机 UUID，首次启动时生成并永久保存
 
--- 曾经同步过的对端设备
+-- 曾经同步过的对端设备。这张表不同步（见 §8）：last_sync_at / last_error 是
+-- 本机视角下的观测值，同步出去只会互相覆盖
 CREATE TABLE devices (
     device_id    TEXT PRIMARY KEY,   -- UUID
     name         TEXT NOT NULL,      -- "xiyufe 的 PC"
     platform     TEXT NOT NULL,      -- 'windows' | 'android'
-    last_sync_at INTEGER,            -- Unix ms，上次成功同步的时间
-    last_error   TEXT                -- 上次失败原因，成功时清空
+    last_sync_at INTEGER,            -- Unix ms，本机观测到的"该设备上次同步成功"的时间
+    last_error   TEXT                -- 该设备上次失败原因，成功时清空
 );
 ```
 
@@ -312,6 +301,27 @@ fp_verified_at = max(本次扫描开始时刻, 该文件当时的 mtime)
 
 **另一个必须做的检查：** 算指纹前后各 `stat` 一次，两次结果（size 或 mtime）不一致就放弃这一轮，不写库。否则会把一个"算的时候正在被改写"的指纹记下来，之后文件没再变，这个错指纹就永久留在库里了。
 
+### 2.5.1 登记：一个文件如何变成一条曲目
+
+扫描器不是唯一的入口。用户从曲库往播放列表/播放队列加歌时，也要保证曲目在 `tracks` 里有行——这个动作叫**登记**（`register_file`）。
+
+```text
+register_file(绝对路径):
+1. 按 file_path 查 track_files
+     命中 → 直接返回 track_id，不读标签、不碰文件
+2. 没命中 → 走扫描器同一条单文件入库流程 → 返回 track_id
+```
+
+**第 1 步不读标签是关键。** 已经登记过的文件再登记一次，代价只是一次索引查询（微秒级）；如果每次都读标签，往列表里批量加 200 首就要读 200 次文件。
+
+**第 2 步必须走完整入库流程，不能只读标签就插行。** `tracks.fingerprint` 是 `NOT NULL UNIQUE`（§2.4），而指纹只能由音频算出，读标签读不出来。所以第 2 步就是扫描器处理单个文件的那套动作：算指纹、`INSERT tracks`、按需 `INSERT artists`/`albums`、`INSERT track_files`、算 `work_key`/`title_norm`。**登记与扫描共用一份代码**，不存在两套建行逻辑，也就不会出现"扫描器建的行缺字段"。
+
+代价：第 2 步比只读标签贵，要读 512 KiB 算指纹（实测 0.5 ms/首）。但这一步只在文件从未入库时发生；加歌入口收敛到曲库之后（§2.7.1），能加入列表/队列的文件必然已经在库里，正常情况下永远走第 1 步。第 2 步是给"库里有文件但登记行丢了"这类异常兜底的。
+
+**只在加入播放队列/播放列表时登记，不是任何文件进入应用都登记。** 加歌入口收敛到曲库之后，能进入列表/队列的文件必然来自曲库，此时"顺手登记"是必要且充分的。命令行打开文件、拖放等旁路一旦取消，登记就不需要覆盖它们。
+
+**路径必须先归一化。** 判重比的是路径字符串，`music/a.mp3` 与 `D:\Music\a.mp3` 会被当成两个文件、建出两条曲目、同一首歌在列表里出现两次。实测出现过这个问题。归一化在调用方做（`absoluteFilePath()`），core 层只认绝对路径。
+
 ### 2.6 曲目-艺术家（多对多）
 
 ```sql
@@ -339,7 +349,6 @@ CREATE TABLE playlists (
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL,
     updated_by  TEXT    NOT NULL,
-    revision    INTEGER NOT NULL DEFAULT 1,
     deleted_at  INTEGER
 );
 
@@ -354,12 +363,14 @@ CREATE TABLE playlist_items (
     -- 排序键：稀疏整数，间隔 1024。不用连续 position，理由见 §1 规则一
     order_key   INTEGER NOT NULL,
 
-    -- 本机解析结果；本机没有这首歌时为 NULL
+    -- 登记：这一条的标签从曲库的哪一项取。本机显示一律走它（见 §2.7.1）。
+    -- 本机没有这条曲目时为 NULL，此时才退回下面的 ref_* 兜底显示。
     track_id    INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
 
-    -- 便携引用：跟着条目一起同步，让对端能凭它找到自己的那份文件
-    ref_fingerprint TEXT,            -- 内容指纹，唯一真正跨设备有效的引用键
-    ref_title       TEXT,            -- 指纹没命中时的标签回退
+    -- 同步兜底：条目要跨设备，而对端的 track_id 与本机无关，靠这组值在对端
+    -- 重新找到曲目并重新登记。本机显示**不读**它们（见 §2.7.1）。
+    ref_fingerprint TEXT,            -- 内容指纹，跨设备重新登记的首选线索
+    ref_title       TEXT,            -- 指纹没命中时的模糊匹配线索，兼显示兜底
     ref_artist      TEXT,
     ref_album       TEXT,
     ref_duration_ms INTEGER,
@@ -369,20 +380,33 @@ CREATE TABLE playlist_items (
     -- 同步字段：条目现在是逐条同步的实体
     updated_at  INTEGER NOT NULL,
     updated_by  TEXT    NOT NULL,
-    revision    INTEGER NOT NULL DEFAULT 1,
     deleted_at  INTEGER              -- 条目墓碑，见 §7
 );
 
 CREATE INDEX idx_items_playlist ON playlist_items(playlist_id, order_key)
     WHERE deleted_at IS NULL;
 CREATE INDEX idx_items_sync     ON playlist_items(updated_at);
+
+-- 设备私有侧表：不参与同步，不进合并，不参与墓碑
+CREATE TABLE playlist_item_sources (
+    item_uid TEXT PRIMARY KEY REFERENCES playlist_items(uid) ON DELETE CASCADE,
+    path     TEXT NOT NULL
+);
 ```
+
+**文件路径必须放在设备私有侧表 `playlist_item_sources` 里，不能放进 `playlist_items`。** 条目是跨设备同步的实体，而同一首歌在 Windows 上可能是 `D:\音乐\晴天.mp3`、在手机上可能是 `/storage/emulated/0/Music/晴天.mp3`。路径一旦进了同步行，对端的路径就会覆盖本机，本机立刻"找不到文件"——而文件明明就在那里。所以 `playlist_items` 只存与位置无关的东西：本机的 `track_id` 登记，加上一组 `ref_*` 同步兜底值。路径单独一张表、只在本机读写。
+
+这张表也因此**不进合并、不参与墓碑**：它没有 `updated_at`，没有 `deleted_at`。一张只在本机存在的表没有"冲突"这个概念。
+
+**`ON DELETE CASCADE` 只在物理删除时触发，而条目是软删除。** 用户删掉一个条目时写的是 `playlist_items.deleted_at`，侧表里的路径行**不会立即消失**，要等墓碑被物理清理（90 天后，§7）时才随 `ON DELETE CASCADE` 一起删。这是有意的：软删除期间保留路径，用户反悔把条目勾选回来时路径还在，不用重新找文件。不要按"删条目路径立即清掉"去实现。
 
 **不能建 `UNIQUE(playlist_id, ref_fingerprint)` 约束。** 两个设备可能各自往同一个列表里加同一首歌，生成两个不同的条目 `uid`——这是两条独立记录，数据库层面看不出来它们是"同一件事"。去重只能在合并时按 `ref_fingerprint` 判断，**不能交给约束**。实测确认：两台设备各加一首 `S`，合并后是两条 `uid` 不同的行。
 
 **`ref_uid` 没有了。** 原来条目上有一列冗余的曲目 `uid`，曲库移出同步之后它失去了意义——两端根本没有共同的曲目 uid。跨设备唯一有效的引用键是 `ref_fingerprint`，它由音频内容算出，两端独立计算也能一致。
 
-**为什么条目要冗余存标签？** 假设 Windows 上有 300 首的播放列表，Android 上只同步来 250 首。若只存 `track_id`，剩下 50 条无处可指，只能丢弃——下次你回到 Windows，那 50 首就永远从列表里消失了。冗余存 `ref_*` 后，Android 把 50 条标为「缺失」灰显保留，等你把那 50 首文件拷过去，它们自动复活。
+**为什么条目要存 `ref_*`？** 假设 Windows 上有 300 首的播放列表，Android 上只同步来 250 首。若条目上什么都没有，剩下 50 条无处可指，只能丢弃——下次你回到 Windows，那 50 首就永远从列表里消失了。有了 `ref_*`，Android 把 50 条标为「缺失」灰显保留，等你把那 50 首文件拷过去，它们自动复活。
+
+**但 `ref_*` 不是标签的第二个真源，是同步兜底。** 它只在对端重新登记之前充当临时线索；本机显示一律读 `tracks`（§2.7.1）。早期设计里条目和队列各自冗余存一份 `title/artist/album`，结果是同一首歌在两处显示不一致——实测从队列拷进列表时专辑名丢失，而改一次标签要改两处。现在不这么做了。
 
 **为什么必须是两张表，不能把条目塞进 `playlists` 的一个 JSON 列？** 这是最直觉的替代方案：一张表、一个 `items_json TEXT`，读写都是整体替换。实测 300 首的列表在中间插入 1 首：
 
@@ -395,6 +419,42 @@ CREATE INDEX idx_items_sync     ON playlist_items(updated_at);
 
 另外两个次要理由：JSON 列没法建索引（按 `order_key` 排序要全量解析）；改一条要重写整行，SQLite 的 WAL 里留下完整的一份旧副本，写入放大与列表长度成正比。
 
+### 2.7.1 标签只有一个来源：曲库
+
+条目和队列**都不存标签**，只登记 `track_id`，显示时读 `tracks`。这条规则的成本只有一次 JOIN，换来的是"改一次标签只改一处"。
+
+| | 早期设计 | 现在 |
+| --- | --- | --- |
+| 列表条目的标签 | `ref_title` / `ref_artist` / `ref_album` 各存一份 | 读 `tracks` |
+| 队列条目的标签 | 队列侧表再存一份 | 读 `tracks` |
+| 改一次标签 | 改 N 处，漏一处就显示不一致 | 改一处 |
+
+实测过不一致的后果：从播放队列把两首拷进播放列表，专辑名丢失——因为队列侧表当时压根没有 album 列，而列表那边读的是自己存的那份。两份真源必然漂移。
+
+**加歌入口只有曲库一个。** 播放列表和播放队列都不能凭空加入文件，也不能直接互相拷贝，必须走"回曲库取到曲目 → 在目标里新建条目并登记 `track_id`"这一条路。
+
+**列表 → 列表用复制，不用引用。** 引用（条目指向另一个列表的条目）在两端都同步时能省空间，但被引用的那个列表如果没同步到本机，引用就是悬空的。复制产生新 `uid`、新 `order_key`、同一个 `track_id`，两边各自独立。
+
+**找不到就失败，不猜。** 目标条目在曲库里的那条没了、或同步到 B 设备而 B 设备没有对应登记，拷贝必须报错并提示「曲库无相应条目！」。半途显示成空行比报错更难查。
+
+**`ref_*` 的定位是同步兜底，不是第二份真源。** 它有三个用途，都只在"本机还没有登记"的窗口里生效：
+
+| 用途 | 说明 |
+| --- | --- |
+| 对端重新登记的线索 | 首选 `ref_fingerprint`；未命中再用 `(ref_title, ref_artist, ref_album, ref_duration_ms)` 模糊匹配，时长容差 ±2 秒 |
+| 显示兜底 | `track_id` 为空时用它显示歌名，而不是留一行空白 |
+| 缺失标记 | 兜底显示的行标为「缺失」灰显，文件到位后自动复活 |
+
+**`ref_*` 是登记那一刻的快照，之后不再维护。** 本机显示读 `tracks`，所以用户改标签后条目立刻显示新值，而 `ref_*` 里还是旧值——这不影响任何东西，它只在对端登记时当线索用。反过来，如果拿 `ref_*` 当显示来源，就会变成"改完标签列表里还是旧名字"。
+
+**重新登记的时机**：条目从对端同步进来之后、首次显示之前。命中就写入本机 `track_id`，之后一切走曲库；不命中就留 NULL，按上面兜底显示。
+
+**删除曲目时 `track_id` 置 NULL**（`ON DELETE SET NULL`），条目退回 `ref_*` 显示并标缺失。不用 `CASCADE`——用户从曲库删歌不应该连带删掉他精心排的播放列表。
+
+**`ref_*` 不能删。** 曲库不同步（§0.1），所以两端必然存在"这个列表里有、我这台机器上没有"的条目。Windows 上 300 首的列表同步到只有 250 首文件的 Android，剩下 50 条只能靠 `ref_*` 显示。
+
+**已有数据的迁移不做。** 库里旧条目没有 `track_id`，不写迁移方案；它们按上面的兜底规则用 `ref_*` 显示，能看不能拷。
+
 ### 2.8 设置
 
 ```sql
@@ -405,7 +465,6 @@ CREATE TABLE settings (
 
     updated_at INTEGER NOT NULL,
     updated_by TEXT    NOT NULL,
-    revision   INTEGER NOT NULL DEFAULT 1,
     deleted_at INTEGER
 );
 ```
@@ -413,7 +472,7 @@ CREATE TABLE settings (
 `scope` 是必要的：**有些设置天生不该同步。**
 
 - `shared`：主题、语言、EQ 曲线、音量、播放模式、交叉淡化时长。
-- `device`：输出设备名、缓冲帧数、**输出模式三档（`audio.output_mode`）**、**动态取色开关（`ui.dynamic_color`）**、窗口位置尺寸、Android 上是否用 SAF（存储访问框架）、**音乐库所在目录列表**。
+- `device`：输出设备名、缓冲帧数、**输出模式三档（`audio.output_mode`）**、**动态取色开关（`ui.dynamic_color`）**、窗口位置尺寸、Android 上是否用 SAF（存储访问框架）、**音乐库目录的勾选状态（见 §2.8.1.1，实际存在独立表里，不是设置键）**。
 
 把 `device` 的设置也同步，结果是 PC 的 "WASAPI 独占" 被推到手机上，手机找不到那个设备，播放直接哑掉。同理，音乐库目录是绝对路径，跨设备同步毫无意义且会让对端反复扫描一个不存在的目录。
 
@@ -421,26 +480,63 @@ CREATE TABLE settings (
 
 `ui.dynamic_color`（bool，默认 `false`）同理是 `device` 作用域：它取的是**这台设备的壁纸**，换台手机就是另一套颜色，同步过去只会让另一台设备的品牌色莫名其妙地变掉。视觉规格的三条定案见 [TODOLIST.md](TODOLIST.md) 的 T-H16。
 
-### 2.8.1 曲库相关的设置项
-
 | 键 | 类型 | 默认 | 作用域 | 文案 |
 | --- | --- | --- | --- | --- |
-| `library.folders` | 字符串数组 | `[]` | `device` | 「音乐库目录」 |
-| `library.scan_on_start` | bool | `true` | `device` | 标题「启动时扫描变更」，副标题「在后台检查音乐库有没有新增或移动的文件」 |
+| `library.scan_on_start` | bool | `false` | `device` | 标题「启动时扫描变更」，副标题「在后台检查音乐库有没有新增或移动的文件」 |
 | `library.scan_delay_seconds` | 整数 | `30` | `device` | 启动后延迟多久开始扫描。不暴露在 UI 上，留给调试 |
 
-**`library.scan_on_start` 默认开、缓慢扫描以减小资源占用。**
+**`library.scan_on_start` 默认关。** 扫描默认只由用户手动点击触发：不点就什么都不发生，行为最可预期。想要自动更新的用户可以自己打开。
 
-**为什么不做文件系统监听。** Windows 的 `ReadDirectoryChangesW` 有一个目录一个句柄的成本，监听 8 万个目录会耗尽句柄或触发系统限制；Android 上通过 SAF 拿到的 `content://` 树根本不提供变更通知。两个平台都不可靠的事，做了反而会给人一种"它是实时的"的错觉。宁可让用户明确知道"扫描是定时的、可以手动触发"。
+**音乐文件夹不放在 `settings` 里。** 它不是"一个值"，而是"一棵树 + 每个节点的勾选状态"，见下面的表。放 `settings` 的 JSON 里也能存，但那样每次勾选都要重写整条设置、也没法用 SQL 查"哪些目录生效"。
 
-**扫描过程中的进度要可中断。** 扫描在工作线程跑，播放不等待它；添加终止按钮，用户关软件或中途终止时，已经写入的行保留，下次扫描从"还没算指纹的那些"继续。
+### 2.8.1.1 音乐文件夹：一张表 + 树上的勾选
+
+```sql
+CREATE TABLE IF NOT EXISTS library_folders (
+    path     TEXT PRIMARY KEY,           -- 归一化后的绝对路径（Windows）/ SAF document id（Android）
+    checked  INTEGER NOT NULL,           -- 1 = 显式勾选，0 = 显式取消
+    added_at INTEGER NOT NULL
+);
+```
+
+**只存显式设置过的节点。** 用户添加 `D:/Music`（默认勾选）后只在表里留一行；把 `D:/Music/Rock` 取消勾选后再加一行。中间层不存，生效状态按下面的规则算出来。
+
+**为什么是一张表而不是 `library.folders` 数组。** 数组只能表达"哪些目录"，表达不了"某个子目录被排除"。用户的需求是"勾选后更深层也都勾选，但可以在子文件夹里取消一部分，用半选框表示部分勾选"——这需要每个节点有独立状态，且能表达"显式取消"与"没有设置"的区别。
+
+**生效状态的解析：最长前缀匹配。**
+
+```text
+对目录 D，从 D 开始向上找，取第一个在 library_folders 里有行的祖先（含 D 自己）：
+  找到且 checked = 1  → D 生效，扫描
+  找到且 checked = 0  → D 不生效，跳过
+  一直找到根都没有    → D 不生效（没有任何祖先被勾选）
+```
+
+这条规则同时满足两种操作：
+
+- **父勾选 + 子取消** → 子不扫（排除子树）。
+- **父取消 + 子勾选** → 子照扫（只扫某个子目录）。
+
+**勾选/取消一个节点时清空它子树内的显式设置。** 勾选 `D:/Music` 时删掉表里所有以 `D:/Music/` 开头的行，然后写入 `D:/Music` 一行 `checked = 1`。这样"勾选一个节点 → 更深层全部跟着勾选"在数据上就是字面成立的，界面上的半选框也不需要额外维护——它由子节点的状态算出来。
+
+**半选框的判定**：一个节点的生效状态是勾选，但它子树里有显式取消的行（或反之）→ 显示半选。三态 checkbox 两端都有现成组件（Qt `CheckBox { tristate: true }`、Compose `TriStateCheckbox`）。
+
+**树的节点不入库。** 展开一个节点时现读磁盘上的子目录（跳过文件，只列目录），用户选中的目录才写进 `library_folders`。这样磁盘上新增一个子目录不需要任何同步动作，也不会出现"库里记着一棵已经不存在的树"。
+
+**路径归一化（两端的规则不同，不能共用一个字符串比较）：**
+
+- Windows：分隔符统一为 `/`、去掉尾部分隔符、**大小写不敏感**比较（`D:/Music` 与 `d:/music` 是同一个目录，NTFS 默认如此）。
+- Android：SAF 返回的是 `content://` URI，比较对象是**解码后的 document id**（`primary:Music` / `primary:Music/Rock`），不是 URI 字符串本身。不要拿 `content://...` 直接做前缀比较——不同授权方式下同一个目录的 URI 可能不同。
+
+**添加重复路径就合并。** 用户再次添加已在树里的目录时，定位到那个节点并展开，不改动它的勾选状态。有了树之后不存在"两条并列的路径互为父子"这种情况：`D:/Music` 和 `D:/Music/Rock` 在树里是同一条链上的两个节点。
 
 ### 2.8.2 曲库扫描的算法（写在这里是因为它同时决定了两张表怎么用）
 
 ```text
-启动 / 手动触发
+手动触发（或 library.scan_on_start 打开时在启动后延迟触发）
   ↓
-1. 读取 library.folders，递归枚举，对每个文件 stat() 得到 (path, size, mtime)
+1. 从 library_folders 里取出所有 checked = 1 的行作为根，
+   对每个根递归枚举，遇到 checked = 0 的显式取消节点就跳过整棵子树
    —— 只读元数据，不打开文件内容       实测 10 万文件约 3.0 秒
   ↓
 2. 一次性把所有 track_files.present 置 0
@@ -463,13 +559,31 @@ CREATE TABLE settings (
 
 **`present` 先全置 0 再逐个置 1 的做法**，比"扫描完再比对哪些路径消失了"简单，且不需要在内存里保留完整路径集合（10 万条路径字符串约 10 MB，不算大但没必要）。
 
+**取消勾选一个目录 = 它下面的文件不在场。** 下次扫描枚举不到它们，`present` 保持 0，`tracks.has_local_file` 变 0，界面上是灰条，`tracks` 行不删。重新勾选再扫一次就恢复，指纹有缓存不用重算。这与"文件被移走"是同一套处理，不需要额外分支。
+
+**为什么不做文件系统监听。** Windows 的 `ReadDirectoryChangesW` 有一个目录一个句柄的成本，监听 8 万个目录会耗尽句柄或触发系统限制；Android 上通过 SAF 拿到的 `content://` 树根本不提供变更通知。两个平台都不可靠的事，做了反而会给人一种"它是实时的"的错觉。宁可让用户明确知道"扫描是手动的、可以随时点"。
+
+**扫描过程中的进度要可中断。** 扫描在工作线程跑，播放不等待它；添加终止按钮，用户关软件或中途终止时，已经写入的行保留，下次扫描从"还没算指纹的那些"继续。
+
 ### 2.9 播放队列（设备本地，不参与同步）
 
 ```sql
 CREATE TABLE play_queue (
     id       INTEGER PRIMARY KEY,
+
+    -- 条目自身的 UUID。队列每次整体重写，rowid 会变，侧表无从 join，所以条目
+    -- 需要一个稳定的身份。这一列 DATA_MODEL 早期版本没有，是实现时补的。
+    uid      TEXT    NOT NULL UNIQUE,
+
     position INTEGER NOT NULL,
-    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+
+    -- 登记：这条队列条目代表曲库里的哪一首。
+    --
+    -- 可空，和 playlist_items.track_id 一样是 ON DELETE SET NULL，理由是同一个：
+    -- 曲库没有这一首（文件被删、被移走、或旧队列还没登记）时，条目要留着并显示
+    -- 成"缺失"，不能静默消失。队列文件丢失本来就不是删条目的理由——用户要能看见
+    -- 自己排过什么，再决定怎么办。
+    track_id INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
 
     -- 这条是怎么进队列的：决定 UI 上的颜色，也是你之前提的"插播要区分开"
     origin   TEXT    NOT NULL,
@@ -480,9 +594,29 @@ CREATE TABLE play_queue (
 
     added_at INTEGER NOT NULL
 );
+
+-- 设备私有侧表：队列的条目是自己的实体（每次整体重写），rowid 不稳定，
+-- 所以侧表按队列条目的 uid 关联，而不是按 play_queue.id
+CREATE TABLE play_queue_sources (
+    entry_uid TEXT PRIMARY KEY REFERENCES play_queue(uid) ON DELETE CASCADE,
+    path      TEXT NOT NULL          -- 绝对路径，本机唯一
+);
+
+-- 队列的少量标量状态。目前只有一项：当前播放到哪一条（按条目 uid 记）。
+-- 不用 play_queue.position 记，因为拖动排序会改 position，而"当前播的是谁"不该跟着变。
+CREATE TABLE play_queue_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 ```
 
+**`track_id` 可空，和播放列表条目一样是 `ON DELETE SET NULL`。** 早期写的是 `NOT NULL ... ON DELETE CASCADE`，实现时改掉了：从曲库删一首歌不该连带把用户排好的队列条目删掉，文件被移走的旧队列条目也仍然要能显示出来（变暗、不可播），否则用户重启后只会看到队列莫名其妙少了几条。`track_id = 0`（列上就是 NULL）表示"曲库没有这一首"，此时条目没有标签可读，界面显示文件名。
+
+**登记时机**：`PlayQueueStore::load()` 读到 `track_id` 为空的旧条目时，按 `play_queue_sources.path` 调一次 `LibraryStore::register_file()` 重新登记，填回 `track_id` 并从 `tracks` 读标签。每首约 1 ms（读两次文件算指纹），一次加载几千条也只是几秒的一次性成本；登记失败的那条保持 `track_id = 0`。保存时写的是已经登记好的 `track_id`。
+
 队列**不进同步**：两台设备的播放进度天然不同步，强行同步只会打架。它保存在本地，重启后恢复，仅此而已。
+
+**队列和列表一样不存标签。** 标签一律读 `tracks`（§2.7.1），侧表只有路径。早期版本在 `play_queue_sources` 里存了 `title` / `artist` / `album` / `duration_ms` 四列，结果是同一首歌在队列和列表两处显示不一致（实测从队列拷进列表时专辑名丢失），改一次标签要改两处。这四列要删掉；`play_queue_sources` 是 v0.2 建的，已有数据的库需要迁移——`CREATE TABLE IF NOT EXISTS` 不会删列，得走建新表 + 搬数据 + 改名。
 
 `origin` 正是支撑你要求的「插播歌曲用颜色区分」的字段——UI 不需要猜测某条是插播的，它直接读这个值。
 
@@ -521,7 +655,7 @@ CREATE TABLE play_history (
     track_fingerprint TEXT NOT NULL,
 
     -- 统计聚合键，写入时按当时的标签算好并冻结。NULL = 这个文件没有标题标签，
-    -- 不参与听歌汇总（见 §4.6）
+    -- 统计时退回用 track_fingerprint 归入「未识别」（见 §2.15）
     work_key   TEXT,
 
     played_at  INTEGER NOT NULL,          -- 开始播放时间，Unix ms
@@ -547,9 +681,8 @@ CREATE TABLE play_history (
     count_threshold   INTEGER NOT NULL,   -- 当时用的是百分之多少，仅供展示和排查
 
     updated_at INTEGER NOT NULL,          -- 与 §1 规则一致
-    updated_by TEXT    NOT NULL,
-    revision   INTEGER NOT NULL DEFAULT 1,
-    deleted_at INTEGER
+    updated_by TEXT    NOT NULL
+    -- 没有 deleted_at：播放历史不支持跨设备删除（§2.15）
 );
 
 CREATE INDEX idx_history_time  ON play_history(played_at DESC);
@@ -557,6 +690,8 @@ CREATE INDEX idx_history_track ON play_history(track_fingerprint, played_at DESC
 CREATE INDEX idx_history_work  ON play_history(work_key, played_at DESC) WHERE work_key IS NOT NULL;
 CREATE INDEX idx_history_sync  ON play_history(updated_at);
 ```
+
+**没有 `deleted_at`：播放历史不支持跨设备删除。** 用户可以在本机删掉某条收听记录（物理 `DELETE`），对端那条不受影响，下次同步也不会把它删回来——合并规则对 `play_history` 是 `INSERT ... ON CONFLICT(uid) DO NOTHING`，删除不会被传播，已存在的行也不会被改写。这是有意的：播放历史是明细，跨设备删一条的价值远低于实现墓碑 + 合并规则的成本。
 
 **为什么是 `track_fingerprint` 而不是 `track_uid`：** 曲库不同步，两端各自扫自己的文件，算出来的 uid 毫无关系。而指纹是**函数**——同一段音频在 PC 和手机上算出同一个值。实测：PC 记 2 次、手机记 2 次，按 `track_uid` 聚合成两组各 2 次（错），按 `track_fingerprint` 聚合成 4 次（对）。
 
@@ -731,13 +866,13 @@ CREATE TABLE track_ratings (
     rating      INTEGER NOT NULL,          -- 0-5 星；0 = 用户明确清除到未评分
 
     updated_at  INTEGER NOT NULL,
-    updated_by  TEXT    NOT NULL,
-    revision    INTEGER NOT NULL DEFAULT 1,
-    deleted_at  INTEGER
+    updated_by  TEXT    NOT NULL
 );
 
 CREATE INDEX idx_ratings_sync ON track_ratings(updated_at);
 ```
+
+**没有 `deleted_at`。** 清除评分用 `rating = 0` 表达（带时间戳的写），不用墓碑——一行"存在但值是 0"的记录已经足够表达"用户明确清除了"，再叠一个 `deleted_at` 就出现了两种表达同一个意思的方式。
 
 **`rating` 是 `NOT NULL`，用 0 表示"未评分"。** 不能在这里用 `NULL`，也不能用"删掉这一行"来表达清除——那样清除就成了一次没有时间戳的删除，同步看不见它。实测过：PC 评 3 星（t=200）→ 手机改 4 星（t=300）→ PC 清除（t=400），三端最终都是未评分。**清除也是一次带时间戳的写。**
 
@@ -765,7 +900,6 @@ CREATE TABLE play_stats (
 
     updated_at INTEGER NOT NULL,
     updated_by TEXT    NOT NULL,
-    revision   INTEGER NOT NULL DEFAULT 1,
 
     CHECK (identified IN (0, 1)),
     PRIMARY KEY (stats_key, device_id)
@@ -823,8 +957,7 @@ CREATE TABLE stats_hidden (
     restored_at INTEGER,                 -- 之后又重新统计的时刻；NULL = 一直隐藏
 
     updated_at  INTEGER NOT NULL,
-    updated_by  TEXT    NOT NULL,
-    revision    INTEGER NOT NULL DEFAULT 1
+    updated_by  TEXT    NOT NULL
 );
 ```
 
@@ -857,7 +990,7 @@ HAVING SUM(s.play_count) > 0;
 
 **清理策略**：`restored_at` 已过去的隐藏行与 `updated_at < restored_at` 的 `play_stats` 旧行可以删掉，这是确定性动作，两端各自清理后结果一致。`last_played_at` 与快照列跟着 `play_stats` 行走，不需要额外处理。
 
-**删除的是「作品」，不是「这次收听」**。同一 `stats_key` 下的所有设备的行一起被隐藏——因为列表一行只代表一首歌，用户的意思是"这首歌别再上我的榜"，不是"把我电脑上那 42 次删掉"。要删某一次具体的收听，那是播放历史明细页的事，删 `play_history` 里那一行即可，汇总不受影响（它早已累加过）。
+**删除的是「作品」，不是「这次收听」**。同一 `stats_key` 下的所有设备的行一起被隐藏——因为列表一行只代表一首歌，用户的意思是"这首歌别再上我的榜"，不是"把我电脑上那 42 次删掉"。播放历史明细页里删掉某一次收听是另一件事：**只在本机删除，对端不受影响**（§2.10 说明为什么不做跨设备删除），汇总早已累加过，不受影响。
 
 **入口是长按 / 右键，且必须二次确认。** 排行榜每一行**不常驻删除按钮**——统计页是给人看的，每行挂个垃圾桶会让整页变成批量操作台，也容易被误触。做法是长按（Android）或右键（Windows）弹出上下文菜单，菜单里才有「从统计中移除」；点它之后还要一个确认对话框，写明"这个操作会把这件作品从所有设备的听歌次数排行里移除，播放历史记录不受影响"。二次确认是必需的：这个操作**跨设备生效**，本机点了之后手机上那条也消失，误触的代价无法靠"撤销"挽回（撤销要做成一次带时间戳的反向写，代价远大于确认框）。
 
@@ -1016,7 +1149,7 @@ ORDER BY pinyin_key                            -- 走覆盖索引
 
 | 项 | 数值 |
 | --- | --- |
-| 字典体积 | 6763 个常用汉字，紧凑表 **16 KiB**（2 字节音节编号 + 音节字符串池），朴素文本表 56 KiB |
+| 字典体积 | **20902 个汉字（U+4E00–U+9FA5 全区间）、411 个音节**，紧凑表 **约 44 KiB**（2 字节音节编号 × 20902 + 音节字符串池 1738 B + 偏移表 824 B）；源码里是 114 KB，因为按十六进制字面量写 |
 | 存储 | 只放 `artists` / `albums`，不放 `tracks`。5000 个艺术家 **98 KiB**；2 万个 391 KiB |
 | 生成耗时 | 2 万个名字 **7.3 ms**（Python）；C++ 快 20–50 倍，可忽略 |
 
@@ -1031,6 +1164,15 @@ ORDER BY pinyin_key                            -- 走覆盖索引
 
 ## 4. 跨设备曲目身份：`fingerprint`
 
+同一个"曲目内容指纹"在四张表里出现，列名不同是上下文需要，不是笔误：
+
+| 表 | 列名 | 为什么叫这个 |
+| --- | --- | --- |
+| `tracks` | `fingerprint` | 曲库自己的身份列 |
+| `track_ratings` | `fingerprint` | 评分直接以曲目身份为键，不需要前缀 |
+| `play_history` | `track_fingerprint` | 同表还有 `work_key`，必须区分"哪首歌"与"统计键" |
+| `playlist_items` | `ref_fingerprint` | `ref_*` 是一组同步兜底值，前缀表示"不是真源" |
+
 这是整个同步设计里最麻烦的一块。
 
 **问题：** Windows 上「晴天」的 `track_id` 是 42，Android 上是 917。播放列表引用哪个？文件路径？两端路径不可能一样。标签？同一首歌在专辑版和精选集版里标签可能不同，还会撞名。
@@ -1042,12 +1184,15 @@ fingerprint = SHA-256( audio_len_bytes
                      ‖ first 256 KiB of audio payload
                      ‖ last  256 KiB of audio payload )
 
-其中 audio payload = 文件去掉 ID3v2 / APEv2 / ID3v1 / Lyrics3 之后的纯音频数据
+其中 audio payload = 已定位的音频区间，标签区不算
+     （ID3v2 / APEv2 / ID3v1 / Lyrics3 / FLAC metadata block / MP4 box 头 / OGG 头 packet）
 ```
+
+**"头尾各 256 KiB"是对音频区间取的，不是对文件取的。** 这句话必须写清楚，因为 FLAC 的 `PICTURE` block 可以大到几百 KB：实测给一个 FLAC 加 650 KB 封面后，metadata 区共 658,701 字节，**文件前 256 KiB 全是封面数据、一个音频字节都没有**，按"文件前 256 KiB"算出的指纹跟着封面变了（见下表）。
 
 **为什么必须先剥标签。** 最初的设计是不剥标签、直接对头尾 256 KiB 取哈希。实测发现这条路不成立：给一个文件写入 217 字节的 ID3v2 标签，头尾哈希立刻改变，**同一首歌变成了两首歌**，播放次数和评分随之丢失。在尾部追加 128 字节的 ID3v1 也一样。而用工具改标签、自动整理软件补封面、`foobar2000` 回写 ReplayGain，这些都是每天都在发生的事。
 
-剥标签之后，同一段音频在下列五种形态下指纹完全一致（实测）：
+剥标签之后，同一段音频在下列五种形态下指纹完全一致（实测，MP3 素材）：
 
 | 文件形态 | 音频区间 | 指纹 |
 | --- | --- | --- |
@@ -1057,7 +1202,28 @@ fingerprint = SHA-256( audio_len_bytes
 | + APEv2 尾（100 字节） | 210..614610 | `120820363b058fda` |
 | + APEv2 + ID3v1 | 210..614610 | `120820363b058fda` |
 
-剥标签的代价是**零**：仍然只读 512 KiB，只是把起点从 0 挪到 `10 + syncsafe(tag_size)`，把终点从文件末尾挪到标签之前。
+**各容器的音频区间怎么定位。** 只对四种主力格式做精确解析，其余按整文件头尾退化：
+
+| 容器 | 标签位置 | 音频区间 | 定位代价 |
+| --- | --- | --- | --- |
+| MP3 / MP2 / AAC(ADTS) / APE / WavPack | ID3v2 在头、APEv2 与 ID3v1 在尾 | 去掉头尾标签后的整段 | 读 10 字节判魔数 |
+| FLAC | `VORBIS_COMMENT` / `PICTURE` 等 metadata block 链在音频帧之前 | 最后一个 metadata block 之后到 EOF | 顺序遍历 block 链（每个 4 字节头：1 bit last + 7 bit type + 24 bit 长度） |
+| MP4 / M4A | `moov.udta.meta.ilst`，`mdat` 可能在前也可能在后 | 顶层 box 里的 `mdat` 载荷（跳 8 或 16 字节 box 头） | 遍历顶层 box，`moov` 在前后都成立 |
+| OGG / Opus | Vorbis comment 在第二个 page 的 packet 里；Opus 在 `OpusTags` | 跳过头部 packet（Vorbis 3 个 / Opus 2 个）之后的音频 packet 区间 | 遍历 page 链 |
+| 其余 17 种扩展名 | 不做解析 | 整文件头尾 | 零 |
+
+**代价不是零，是"一次容器头解析"。** MP3 是零（把起点从 0 挪到 `10 + syncsafe(tag_size)`，终点从文件末尾挪到标签之前）；FLAC / MP4 / OGG 要先走一遍上面那张表的定位，是常数级开销，与文件大小无关。仍然只读 512 KiB 音频。
+
+**实测：不解析容器会让核心承诺不成立。** 给同一段音频加封面，按"文件头尾"算和按"音频区间头尾"算的结果：
+
+| 文件 | 按文件头尾（错误） | 按音频区间（正确） |
+| --- | --- | --- |
+| FLAC 原文件（22,742,470 B） | `a3dd9a9970b6f15b` | `56b23897fc56b5cb` |
+| FLAC + 650 KB 封面 | `2e09e0f106868177` ❌ 变了 | `56b23897fc56b5cb` ✅ |
+| M4A 原文件（20 秒 AAC） | `4022eb2f8fdf9c5f` | `65cb7601176b329f` |
+| M4A + 封面包 | `aa035558a0d0b064` ❌ 变了 | `65cb7601176b329f` ✅ |
+
+该 FLAC 的 metadata block 链共 47,012 字节（`STREAMINFO` 34 / `SEEKTABLE` 540 / `VORBIS_COMMENT` 135 / `PICTURE` 42,245 / `PADDING` 4,038），音频起点 47,016；加封面后 metadata 涨到 658,701 字节（`PICTURE` 650,318）。MP4 的 `mdat` 载荷区间 `(44, 314551)` 两版不变，`moov` 从 4,373 涨到 346,135。
 
 **头部标签的剥法：** 读前 10 字节，`ID3` 魔数命中则标签长度 = 10 + syncsafe 长度（syncsafe：每字节只用低 7 位），若 flags 的第 4 位（`0x10`）置位则再加 10 字节 footer。
 
@@ -1287,10 +1453,10 @@ FROM tracks t
 LEFT JOIN (
     SELECT track_fingerprint, COUNT(*) AS play_count
     FROM play_history
-    WHERE deleted_at IS NULL AND counted = 1   -- 写入时已按阈值判定，见 §2.10
+    WHERE counted = 1                          -- 写入时已按阈值判定，见 §2.10
     GROUP BY track_fingerprint
 ) h ON h.track_fingerprint = t.fingerprint
-LEFT JOIN track_ratings r ON r.fingerprint = t.fingerprint AND r.deleted_at IS NULL
+LEFT JOIN track_ratings r ON r.fingerprint = t.fingerprint
 WHERE 1 = 1
   AND (   IFNULL(h.play_count, 0) < ?          -- 3
       AND IFNULL(r.rating, 0) > ?              -- 3
@@ -1350,7 +1516,7 @@ LIMIT 100 OFFSET ?          -- 实测跳过 2 万行再取 100 行：4.7 ms
 
 用户点「导出」，得到一个文件（SQLite 数据库或 JSON），包含所有 `shared` 范围的表，含墓碑。用户点「导入」，按照规则同步。
 
-这个阶段**不需要 `revision` / `updated_at`**，纯快照。但它已经把表结构用对了，所以阶段二不用改表。
+这个阶段**不需要 `updated_at`**，纯快照。但它已经把表结构用对了，所以阶段二不用改表。
 
 **导出内容就是 §0.1 右边那一列。** 曲库不在里面——所以导出的备份文件很小（几百 KB 量级），可以随手放进网盘。恢复备份到一个空白的曲库上：播放列表条目会全部变成「缺失」灰条保留，等你把音乐文件拷过去、扫描一次，它们凭 `ref_fingerprint` 自动复活。
 
@@ -1455,7 +1621,9 @@ HLC 的代价：
 
 **播放历史是唯一会长大的那一项。** 稳态每年约 1 MiB（gzip 后），日常增量不到 2 KiB。**结论：不需要归档策略，"每天自动备份"完全可行。**
 
-⚠️ **增量拉取看不到删除。** 只拉"比我新的行"是不够的——被删掉的行不会再被推送。所以删除必须表现为一次带时间戳的写入：`deleted_at` 被赋值，`updated_at` 随之更新，这样增量拉取才能看到它。这就是墓碑不能省的根本原因。
+⚠️ **增量拉取看不到删除。** 只拉"比我新的行"是不够的——被删掉的行不会再被推送。所以**需要传播删除的表**必须让删除表现为一次带时间戳的写入：`deleted_at` 被赋值，`updated_at` 随之更新，这样增量拉取才能看到它。这就是墓碑不能省的根本原因。
+
+**本项目需要传播删除的只有 `playlists` / `playlist_items` / `settings` 三张表**（删播放列表、删列表条目、删一条同步设置）。播放历史与星级评分都不做跨设备删除（§2.10、§2.14），它们的删除是本机物理删除，对端不受影响——所以对这两张表，`INSERT ... ON CONFLICT(uid) DO NOTHING`（历史）和 LWW（评分）都不会遇到"删除传不出去"的问题，因为压根不需要传。
 
 ### 播放列表合并：不需要「覆盖 / 不覆盖 / 融合」三选一
 
@@ -1597,6 +1765,8 @@ PC 点了"清除墓碑" → 墓碑行被物理删除，本机不再记得 B 被�
     直接全清
 ```
 
+**`devices.last_sync_at` 是"本机观测到的、该设备上次同步成功的时间"，不是那台设备自己写下的值。** 这张表不同步（§8），每台机器各记各的。这一点是水位判断能成立的前提：如果它被同步覆盖，本机就会用对端"关于本机"的时间去算水位，清墓碑时可能清掉对端还没见过的删除。
+
 实测多设备时这样清完再同步，`B` 不会回来。而单设备用户本来就不存在"对端有 B"这种情况，全清是安全的；如果他们点按钮却看到"清了 0 条"，只会以为功能坏了。**二次确认和逻辑正确是两件事，两个都要。**
 
 **数据量上这个设置其实没必要。** 一条墓碑约 90 字节：
@@ -1643,9 +1813,9 @@ PC 点了"清除墓碑" → 墓碑行被物理删除，本机不再记得 B 被�
 
 ### 墓碑回收
 
-**只对 `playlist_items` 生效**——曲库已经不同步，`tracks` 上没有 `deleted_at` 列了（用户删歌就是 `DELETE` 行）。
+**对 `playlists` / `playlist_items` / `settings` 三张表都适用**——曲库已经不同步，`tracks` 上没有 `deleted_at` 列了（用户删歌就是 `DELETE` 行）。
 
-`playlist_items.deleted_at` 早于 90 天、且所有已知设备都已同步过该时间点的行，物理删除。这需要读 `devices.last_sync_at`——所以那张表不是摆设。
+`deleted_at` 早于 90 天、且所有已知设备都已同步过该时间点的行，物理删除。这需要读 `devices.last_sync_at`——所以那张表不是摆设。
 
 ---
 
@@ -1654,17 +1824,21 @@ PC 点了"清除墓碑" → 墓碑行被物理删除，本机不再记得 B 被�
 | 表 | 用途 | 同步 | 说明 |
 | --- | --- | --- | --- |
 | `meta` | 键值元信息 | 部分 | `device_id` 不同步 |
-| `devices` | 对端设备 | 是 | |
+| `devices` | 对端设备 | 否 | 本机视角的观测值；同步会互相覆盖 `last_sync_at` |
 | `artists` | 艺术家 | **否** | 本机扫描缓存，不是同步实体 |
 | `albums` | 专辑 | **否** | 本机扫描缓存 |
 | `tracks` | 曲目 | **否** | 本机扫描缓存；`fingerprint`/`work_key` 两端各算各的也能一致 |
 | `track_files` | 曲目的本地文件 | 否 | 设备本地；一首曲目可对应多个文件 |
+| `library_folders` | 音乐文件夹的勾选状态 | 否 | 设备本地；只存显式设置过的节点，生效状态按最长前缀匹配算（§2.8.1.1） |
 | `track_artists` | 曲目-艺术家关系 | 否 | 随曲目，本机派生 |
 | `track_ratings` | 星级评分 | 是 | 稳定键 `fingerprint`；曲库不同步但它必须同步 |
 | `playlists` | 播放列表 | 是 | 稳定键 `uid` |
-| `playlist_items` | 列表条目 | 是 | 逐条同步；`order_key` 稀疏排序；条目墓碑 |
+| `playlist_items` | 列表条目 | 是 | 逐条同步；`order_key` 稀疏排序；条目墓碑；只登记 `track_id` 不存标签 |
+| `playlist_item_sources` | 条目的本机路径 | 否 | 设备私有侧表；不进合并、不参与墓碑 |
 | `settings` | 设置 | 按 `scope` | `device` 的不走同步 |
-| `play_queue` | 播放队列 | 否 | 设备本地 |
+| `play_queue` | 播放队列 | 否 | 设备本地；只登记 `track_id` 不存标签 |
+| `play_queue_sources` | 队列条目的本机路径 | 否 | 设备私有侧表；按条目 `uid` 关联 |
+| `play_queue_meta` | 队列的标量状态 | 否 | 目前只有 `current_uid` |
 | `play_history` | 播放记录 | 是 | 按 `uid` 去重；统计用快照兜底 |
 | `play_stats` | 听歌汇总 | 是 | 主键 `(stats_key, device_id)`，两端永不撞行 |
 | `stats_hidden` | 手动删除的汇总条目 | 是 | 键 `stats_key`；先于 `play_stats` 合并 |
@@ -1674,7 +1848,7 @@ PC 点了"清除墓碑" → 墓碑行被物理删除，本机不再记得 B 被�
 | `sync_runs` | 同步日志（每次一行） | 否 | 只留最近 20 次 |
 | `sync_run_items` | 同步日志分项 | 否 | 随 `sync_runs` 级联删除 |
 
-**注意「同步」那一栏打「是」的只有 8 张**：`devices`、`track_ratings`、`playlists`、`playlist_items`、`settings`（仅 `shared` 部分）、`play_history`、`play_stats`、`stats_hidden`。其余全部是本机私有的缓存或状态，怎么删怎么重建都不影响对端。
+**注意「同步」那一栏打「是」的只有 7 张**：`track_ratings`、`playlists`、`playlist_items`、`settings`（仅 `shared` 部分）、`play_history`、`play_stats`、`stats_hidden`。其余全部是本机私有的缓存或状态，怎么删怎么重建都不影响对端。
 
 ---
 
@@ -1684,20 +1858,25 @@ PC 点了"清除墓碑" → 墓碑行被物理删除，本机不再记得 B 被�
 
 | 议题 | 结论 | 依据 |
 | --- | --- | --- |
-| 曲库真源 | 库优先，保留"打开即播"旁路 | §1 |
+| 曲库真源 | 曲库是**唯一的标签来源**与**唯一的加歌入口**；不保留"打开即播"旁路（命令行打开文件删除） | §2.7.1 |
 | 同步范围 | **曲库不同步**；只同步播放列表、设置（`shared`）、播放历史、星级评分、听歌汇总 | §0.1 |
 | 艺术家/专辑 | 规范表 + 保留原始字符串 | §2.2 §2.3 §2.4 |
 | 播放队列 | 双队列，插播条目用 `origin` 区分颜色 | §2.9 |
 | 洗牌 | 持久化洗牌顺序 | §2.9 |
 | 时长精度 | 毫秒整数 | §5 |
-| 同步字段 | `updated_at` / `updated_by` / `revision` / `deleted_at` | §0 |
+| 同步字段 | `updated_at` / `updated_by` / `deleted_at`（`playlists` / `playlist_items` / `settings` 三张有墓碑） | §0 |
 | 播放记录 | **参与同步**，为听歌统计服务 | §2.10 |
 | 智能播放列表 | JSON 语法树 + 白名单编译 | §6 |
 | 歌词 | 默认只读内嵌；`.lrc` 由开关控制，内嵌永远优先；不建表 | §2.13 |
 | 文件夹层级 | 不建 `folders` 表，用 `track_files.folder_path` 索引 | §2.5 |
 | 文件与曲目分离 | 一首曲目可对应多个文件；同一首歌放在两处不会丢歌 | §2.5 |
 | 缺文件 vs 已删除 | 文件丢失＝`has_local_file = 0`（记录保留）；用户主动删除＝`DELETE tracks` 行（曲库不同步，无需墓碑） | §2.4 §2.5 |
-| 曲目指纹 | 先剥 ID3v2/APEv2/ID3v1 标签，再对纯音频区间取哈希 | §4 |
+| 曲目指纹 | 先定位音频区间（MP3/FLAC/MP4/OGG 四种容器精确解析，其余整文件退化），再对音频区间头尾各 256 KiB 取哈希 | §4 |
+| 指纹的容器覆盖 | **MP3 / FLAC / MP4 / OGG 四种精确**；其余 17 种扩展名退化为整文件头尾，代价是改标签会改指纹 | §4 |
+| 同步字段没有 `revision` | 合并只用 `(updated_at, updated_by)` 的 last-write-wins，`revision` 从未参与决策，已从 7 张表删掉 | §0 |
+| `devices` 不同步 | `last_sync_at` / `last_error` 是本机视角的观测值，同步会互相覆盖；墓碑水位依赖它，所以必须留在本地 | §2.1 §7 §8 |
+| 播放历史不支持跨设备删除 | 删掉 `play_history.deleted_at`；本机删除是物理 `DELETE`，对端不受影响，合并对 `play_history` 是 `ON CONFLICT(uid) DO NOTHING` | §2.10 §2.15 |
+| `track_ratings` 没有墓碑 | 清除评分用 `rating = 0`（带时间戳的写），不再叠一个 `deleted_at` 表达同一件事 | §2.14 |
 | 统计聚合键 | `work_key = 归一化(艺术家) + 归一化(标题)`，不带专辑、不剥括号；跨版本合并 | §4.6 |
 | 无标签文件归为「未识别」 | `work_key` 为空时 `stats_key` 退回 `fingerprint`、`identified = 0`；计入总量、不进排行榜 | §2.15 §4.6 |
 | 扫描时机 | 设置页手动扫描按钮 + 「启动时扫描变更」开关（默认开）；不做文件系统监听 | §2.5 |
@@ -1709,6 +1888,12 @@ PC 点了"清除墓碑" → 墓碑行被物理删除，本机不再记得 B 被�
 | 汇总只做一项排行 | 「听的次数最多」列表，按次数降序，0 次不参与；**不做「听的时间最长」** | §2.15 |
 | 汇总条目可手动删除 | 独立表 `stats_hidden`（键 `stats_key`，带 `restored_at` 边界），跨设备生效；**先于 `play_stats` 合并**；入口为**长按/右键 + 二次确认**，行上不挂常驻按钮 | §2.15 §7 |
 | 编辑曲目标签 | 写回文件本身、**一次只改一个文件**；指纹不变所以 `id` 与评分/列表引用都不受影响；`work_key` 变了**不处理**（不迁移、不加别名表） | §2.16 |
+| 标签唯一来源 | **标签只在 `tracks` 存一份**；播放列表条目与播放队列都不存标签，只登记 `track_id`，显示时读曲库 | §2.7.1 §2.9 |
+| 加歌入口 | **只有曲库一个**；列表→列表用**复制**不用引用（被引用列表没同步时引用悬空）；队列↔列表互拷先回曲库取曲目再复制；登记找不到时**失败并提示「曲库无相应条目！」** | §2.7.1 |
+| 登记时机 | `register_file()` 只在**加入播放队列/播放列表**时调用，不对"任何进入应用的文件"执行；已登记的文件只查 `track_files` 不读盘，未登记的走扫描器同一套入库流程（含算指纹） | §2.5.1 |
+| `ref_*` 的定位 | **同步兜底，不是第二份真源**：对端重新登记的线索 + 本机无该曲目时的显示兜底 + 缺失标记；是登记那一刻的快照，之后不维护 | §2.7.1 |
+| 命令行打开文件 | **删除**。`mp3_windows_app.exe <文件>` 是"音频只从侧栏进来"的唯一例外，入口收敛到曲库后没有存在理由 | §2.7.1 |
+| 已有条目的迁移 | **不做**。库里旧条目没有 `track_id`，按兜底规则用 `ref_*` 显示，能看不能拷 | §2.7.1 |
 | 增量备份 | 按 `updated_at` 水位；曲库不同步后，播放历史是唯一会长大的项，每年约 1 MiB（gzip） | §7 |
 | 播放列表合并 | **自动按 `uid` 合并，不弹三选一**；结果与同步顺序无关 | §7 |
 | 条目墓碑 | `playlist_items` 加 `deleted_at`，删除可传播、不再复活 | §2.7 §7 |
@@ -1730,10 +1915,17 @@ PC 点了"清除墓碑" → 墓碑行被物理删除，本机不再记得 B 被�
 | 同步日志保留量 | **保留最近 20 次**，不做"保留 N 天" | §2.12 |
 | 浮窗的"这次都这样" | **不做**。不加全局开关，也不加列表级同步开关；保持逐条勾选 + 写墓碑 | §7 |
 | 排序键 | **删除 `sort_name`**，英文用 `ORDER BY name_norm`。`sort_name` 在带变音符号时反而更差（`Björk` 被排到 B 区末尾） | §3.2 |
-| 中文排序 | 自带 6763 字拼音表（紧凑 16 KiB），扫描时算出 `artists.pinyin_key` / `albums` 对应列，排序走索引；**必须逐字比较、不可整串拼接**；多音字按第一读音固定；列现在就在表里、**v0.3 才填值** | §3.2 |
+| 中文排序 | 自带 20902 字拼音表（411 个音节，紧凑约 44 KiB），扫描时算出 `artists.pinyin_key` / `albums` 对应列，排序走索引；**必须逐字比较、不可整串拼接**；多音字按第一读音固定；列现在就在表里、**v0.3 才填值** | §3.2 |
 | HLC / 单调钳制 | **都不用**。HLC 治不了并发和水位漏行，却要付 16 字节时间戳 + 失去可读性 + 合并逻辑改造；单调钳制同为极罕见场景加状态。接受局限，靠「强制全量同步」按钮兜底 | §7 |
 | 增量水位定义 | `last_cursor` = **从对端见过的最大的 `updated_at`**，不是本机此刻时钟 | §7 |
 | `within_days` 算子 | **补进白名单**（`added_at` / `last_played`）。不能用 `NOT before_days` 代替——`NULL` 三值逻辑会让「从没听过」混进「最近听过」 | §6.4 |
+| 音乐文件夹的形态 | **树 + 每个节点的三态勾选**（全选/半选/未选），只列目录不列文件；两端都用框架自带的三态 checkbox，树自己写 | §2.8.1.1 |
+| 勾选状态的存储 | 独立表 `library_folders(path, checked, added_at)`，**只存显式设置过的节点**；生效状态按最长前缀匹配算；勾选一个节点时清空它子树内的显式设置 | §2.8.1.1 |
+| 父取消 + 子勾选 | **允许**：子节点的显式勾选可以覆盖父节点的取消，用来表达"只扫某个子目录" | §2.8.1.1 |
+| 重复添加目录 | **合并**：定位到树里已有的节点并展开，不改动它的勾选状态。有树之后不存在"两条并列路径互为父子" | §2.8.1.1 |
+| 启动时自动扫描 | `library.scan_on_start` **默认关**。扫描只由用户手动点击触发 | §2.8.1 |
+| 取消勾选目录的后果 | 它下面的文件被标成不在场（`present = 0`、`has_local_file = 0`、界面灰条），**`tracks` 行不删**；重新勾选再扫一次就恢复，指纹有缓存 | §2.8.2 |
+| 清空曲库 | 设置里提供，小字描述「删除已登记到曲库的所有条目，不删除源文件」；**只删曲库六张表，保留文件夹配置与勾选状态** | §2.8.1.1 |
 
 ### 未定
 

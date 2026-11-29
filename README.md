@@ -2,7 +2,26 @@
 
 一款开源音乐播放器，**以 Android 为主线**，Windows 为次要端（功能不残，只是排期在后）。
 
-> **状态：早期开发中。** 目前只有核心层的接口与骨架，还不能播放音乐。
+> **状态：v0.1「最小可听」已能跑（Windows），v0.2 已完成，v0.3 曲库正在做。** 播放、暂停、拖动进度条 seek、键盘快捷键、元数据读取（封面 + 标题 + 艺术家 · 专辑）、音量、上一首/下一首/随机/循环、**播放列表**（侧栏增删、拖拽排序、双击播放）、**播放队列**（侧栏分「播放列表 / 播放队列」两页，跨重启保留，缺失文件变灰不播，右键「下一首播放」或「添加到播放队列」）都已完成。**曲库**（v0.3 第一半，2026-11-29）核心已落地：SQLite 建 `artists`/`albums`/`tracks`/`track_files`，内容指纹按容器定位音频区间后取头尾 256 KiB 的 SHA-256（改标签、加封面都不影响），`register_file()` 把一个文件变成一条曲目；播放列表与播放队列不再各存一份标签，条目只登记 `track_id`、显示时读曲库。
+>
+> **⚠️ 当前还不能播放歌曲。** 加歌入口已经收敛到曲库（只能从曲库添加到播放列表/队列），而曲库的**目录扫描器与界面还没做**——没有扫描器就没有曲目可以加进列表。这是刻意的中间状态，不是缺陷。下一轮做文件夹树 + 扫描器 + 曲库界面。
+
+## 构建与运行（Windows）
+
+前置：MSYS2 UCRT64 工具链 + Qt 6 + FFmpeg 开发库 + TagLib + SQLite（装法见 [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md)），以及 CMake 3.24+ 和 Ninja。
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+./build/bin/mp3_windows_app.exe
+```
+
+音频入口只有侧栏一个：播放列表里双击一首歌，整张列表就成为队列。界面上没有「打开文件」按钮、不接受拖放、**也不接受命令行文件参数**——否则"单个文件变成它所在文件夹的队列"会成为第二个看不见的"我在听什么"，与侧栏的队列语义打架。往播放列表里加歌也只从队列页或播放列表页多选后右键「添加到播放列表」，不放文件选择器——它一次只能挑一个文件，还会把已有的歌再加一遍；现在按路径判重，跳过几条会明确报数。
+
+**上面这些都要求曲库里已经有曲目**，而目录扫描器还没做（见顶部状态说明）。
+
+`MP3_BUILD_WINDOWS_APP=OFF` 可以只构建 Core 与测试（没有 Qt 的机器上会自动跳过前端而不是报错）；`MP3_BUILD_TESTS=OFF` 跳过测试。
 
 ## 目标
 
@@ -38,7 +57,7 @@ Core 一份共用，UI 两端各写（理由见 [docs/ARCHITECTURE.md](docs/ARCH
 
 Core 层是唯一有实质性逻辑的地方：解码（FFmpeg）、混音与重采样、DSP、音频输出（WASAPI / AAudio）、元数据（TagLib）、媒体库（SQLite）。它不 include 任何 Qt 头文件，因此可以独立编译、独立测试，也可以被将来的命令行工具或服务端复用。
 
-详细设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，版本规划见 [docs/ROADMAP.md](docs/ROADMAP.md)，依赖与第三方库的选择理由见 [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md)。
+详细设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，版本规划见 [docs/ROADMAP.md](docs/ROADMAP.md)，依赖与第三方库的选择理由见 [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md)，协作规则与已犯错误的清单见 [docs/COLLABORATION.md](docs/COLLABORATION.md)。
 
 ### 关键设计：设备即时钟
 
@@ -47,20 +66,33 @@ Core 层是唯一有实质性逻辑的地方：解码（FFmpeg）、混音与重
 ## 目录结构
 
 ```text
-core/                 纯 C++20 核心库
+core/                 纯 C++20 核心库（零 Qt、零平台假设，两端共用）
   include/mp3/        公开头文件
   src/                实现
+    backend/ffmpeg/   FFmpeg 解码后端
+    backend/miniaudio/ miniaudio 输出后端（WASAPI / AAudio / OpenSL）
   tests/              测试
 apps/
-  windows/            Qt 6 Quick 前端（尚未创建）
+  windows/            Qt 6 Quick 前端
+    qml/              QML 界面
   android/            Kotlin + Compose 前端（尚未创建）
 docs/                 设计文档
-third_party/          第三方源码（尚未创建）
+third_party/miniaudio/ 单头文件，vendor 进仓库（MIT-0）
+third_party/utf8proc/  归一化库源码，vendor 进仓库（MIT）
+third_party/ffmpeg-audio/win64/  自编译的音频专用 FFmpeg 9.1（4 个 DLL + 头文件 + 导入库，LGPL-2.1+）
 ```
 
-## 构建
+## 文档
 
-尚不可用。依赖版本与体积预算见 [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md)，构建脚本会在依赖就位后补齐并测试。
+| 文件 | 内容 |
+| --- | --- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 分层、线程模型、平台差异、两端 UI 并行的理由 |
+| [docs/DATA_MODEL.md](docs/DATA_MODEL.md) | 完整 SQLite schema 与每张表的论证 |
+| [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) | 依赖取舍原则、许可证矩阵、体积预算 |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本计划 |
+| [docs/TODOLIST.md](docs/TODOLIST.md) | 全部功能清单与完成状态 |
+| [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) | 已复现但决定不绕过的平台/第三方问题 |
+| [docs/COLLABORATION.md](docs/COLLABORATION.md) | 协作规则、已犯错误的清单与做法 |
 
 ## 协议
 

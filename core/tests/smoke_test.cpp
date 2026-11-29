@@ -89,15 +89,26 @@ void test_extensions()
     check(!mp3::is_extension_supported("doc"), "doc not supported");
     check(!mp3::is_extension_supported(""), "empty extension not supported");
     check(!mp3::is_extension_supported("flacc"), "longer name not supported");
+    // FFmpeg has no DSDIFF demuxer, so listing `dff` would promise playback the
+    // backend cannot deliver.  `.dsf` (the other DSD container) does work.
+    check(!mp3::is_extension_supported("dff"), "dff not listed (no DSDIFF demuxer)");
+    check(mp3::is_extension_supported("dsf"), "dsf still listed");
 }
 
 void test_decoder_stub()
 {
-    std::printf("[decoder stub]\n");
+    std::printf("[decoder factory]\n");
     mp3::Status st;
     auto dec = mp3::create_decoder("nope.flac", mp3::DecoderOptions{}, st);
-    check(dec == nullptr, "no backend yet -> nullptr");
-    check(st.code() == mp3::ErrorCode::NotSupported, "reports NotSupported");
+    check(dec == nullptr, "unopenable file -> nullptr");
+    // With a backend compiled in the failure is IoError (the file is missing)
+    // or NotSupported (no backend could even be asked).  Both are correct
+    // answers to "open a file that does not exist"; the test asserts the
+    // factory refuses rather than inventing a decoder.
+    check(st.code() == mp3::ErrorCode::NotSupported ||
+              st.code() == mp3::ErrorCode::IoError,
+          "reports NotSupported or IoError");
+    check(!st.message().empty(), "carries a human readable message");
 }
 
 void test_null_output()

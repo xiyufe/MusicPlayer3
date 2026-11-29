@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 xiyufe
+//
+// Sidebar page: what is queued up to play.
+//
+// The list is only a view.  Every mutation goes through PlayerController
+// (`player`), because the controller owns the queue and the play order -- a
+// panel that reordered the queue itself would be a second source of truth and
+// the two would disagree the first time a track ended.
+//
+// Missing files stay in the list, dimmed, and are not played.  Dropping them
+// silently would be the wrong trade: the user can see what they queued and
+// re-point it, whereas a queue that quietly forgets entries looks like data
+// loss.
+
+import QtQuick
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+
+Rectangle {
+    id: panel
+
+    required property color accentColor
+    signal closeRequested()
+
+    color: Material.color(Material.Grey, Material.Shade900)
+
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.margins: 10
+        spacing: 8
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 4
+
+            Label {
+                Layout.fillWidth: true
+                text: "播放队列"
+                color: Material.color(Material.Grey, Material.Shade200)
+                font.pixelSize: 15
+                font.weight: Font.DemiBold
+            }
+
+            ToolButton {
+                text: "清空"
+                font.pixelSize: 12
+                enabled: player.queueSize > 0
+                Material.foreground: enabled ? panel.accentColor
+                                             : Material.color(Material.Grey, Material.Shade600)
+                ToolTip.visible: hovered
+                ToolTip.text: "清空播放队列"
+                onClicked: player.clearQueue()
+            }
+
+            ToolButton {
+                text: "\u00D7"
+                font.pixelSize: 18
+                Material.foreground: Material.color(Material.Grey, Material.Shade400)
+                ToolTip.visible: hovered
+                ToolTip.text: "收起播放队列"
+                onClicked: panel.closeRequested()
+            }
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 1
+            color: Material.color(Material.Grey, Material.Shade800)
+        }
+
+        ListView {
+            id: queueList
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            model: player.queueModel
+            visible: player.queueSize > 0
+
+            // Multi-selection, kept as a plain array replaced wholesale on every
+            // change so bindings re-evaluate.  Rows are identified by index, and
+            // the model is rebuilt from scratch on every queue mutation, which
+            // drops the selection -- deliberately: rows that moved underneath a
+            // stale index would make "add these three" add the wrong three.
+            property var selectedRows: []
+            property int lastClickedRow: -1
+
+            function isSelected(row) {
+                return selectedRows.indexOf(row) >= 0
+            }
+            function selectOnly(row) {
+                selectedRows = [row]
+            }
+            function toggleSelected(row) {
+                const kept = selectedRows.filter(function (value) {
+                    return value !== row
+                })
+                if (kept.length === selectedRows.length)
+                    kept.push(row)
+                selectedRows = kept
+            }
+            function selectRange(from, to) {
+                const low = Math.min(from, to)
+                const high = Math.max(from, to)
+                const rows = []
+                for (let row = low; row <= high; ++row) rows.push(row)
+                selectedRows = rows
+            }
+            /// Rows the next action applies to: the selection when the clicked
+            /// row is part of it, otherwise just the clicked row.
+            function rowsFor(row) {
+                return isSelected(row) ? selectedRows : [row]
+            }
+            function clearSelection() {
+                selectedRows = []
+            }
+
+            // Follow the queue as it plays.  Only when the user has not scrolled
+            // away: yanking the view back on every track change makes browsing
+            // the queue impossible while something is playing.
+            Connections {
+                target: player
+                function onQueueChanged() {
+                    queueList.clearSelection()
+                    queueList.lastClickedRow = -1
+                    if (queueList.currentIndex >= 0 && queueList.atYBeginning)
+                        queueList.positionViewAtIndex(queueList.currentIndex,
+                                                      ListView.Contain)
+                }
+            }
+
+            delegate: Item {
+                id: entry
+                required property int index
+                required property string title
+                required property string subtitle
+                required property string durationText
+                required property string origin
+                required property bool missing
+                required property bool current
+
+                // Only one of the four origins is shown: "play next" is the one
+                // the user just asked for and expects to vanish.  Colouring all
+                // four would mean remembering four rules for a distinction that
+                // rarely matters.
+                readonly property bool oneShot: origin === "play_next"
+
+                width: queueList.width
+                height: 44
+
+                // The row that is playing right now.  A filled bar on the left
+                // edge rather than a colour change on the whole row: the same
+                // accent is used for selection elsewhere, and "where the playhead
+                // is" is a different question from "what did I click".
+                Rectangle {
+                    visible: entry.current
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    width: 3
+                    color: panel.accentColor
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 8
+                    color: queueList.isSelected(entry.index)
+                           ? Qt.rgba(panel.accentColor.r, panel.accentColor.g,
+                                     panel.accentColor.b, 0.22)
+                           : (entryMouse.containsMouse
+                              ? Material.color(Material.Grey, Material.Shade800)
+                              : "transparent")
+                }
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 8
+                    spacing: 0
+
+                    Item { Layout.fillHeight: true }
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: entry.title
+                        // Dimmed, not hidden: the entry is still what the user
+                        // asked for, the file is simply not where it was.
+                        color: entry.missing
+                               ? Material.color(Material.Grey, Material.Shade600)
+                               : (entry.oneShot ? panel.accentColor
+                                                : Material.color(Material.Grey, Material.Shade100))
+                        font.pixelSize: 13
+                        elide: Text.ElideRight
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: entry.subtitle.length > 0
+                        text: entry.subtitle
+                        color: entry.missing ? "#F2B8B5"
+                                             : Material.color(Material.Grey, Material.Shade500)
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                    }
+
+                    Item { Layout.fillHeight: true }
+                }
+
+                Label {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: entry.durationText
+                    color: Material.color(Material.Grey, Material.Shade600)
+                    font.pixelSize: 11
+                }
+
+                MouseArea {
+                    id: entryMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+
+                    onClicked: function (mouse) {
+                        if (mouse.button === Qt.RightButton) {
+                            // Right-clicking outside the selection acts on the
+                            // clicked row only; clicking inside it keeps the
+                            // selection so the menu can work on all of it.
+                            if (!queueList.isSelected(entry.index))
+                                queueList.selectOnly(entry.index)
+                            queueList.lastClickedRow = entry.index
+                            queueMenu.popup()
+                            return
+                        }
+                        if (mouse.modifiers & Qt.ControlModifier) {
+                            queueList.toggleSelected(entry.index)
+                            queueList.lastClickedRow = entry.index
+                            return
+                        }
+                        if ((mouse.modifiers & Qt.ShiftModifier)
+                                && queueList.lastClickedRow >= 0) {
+                            queueList.selectRange(queueList.lastClickedRow,
+                                                  entry.index)
+                            return
+                        }
+                        queueList.selectOnly(entry.index)
+                        queueList.lastClickedRow = entry.index
+                        // A missing file cannot be played, and pretending to
+                        // start it would leave the transport bar lying about
+                        // what is happening.
+                        if (!entry.missing)
+                            player.playQueueRow(entry.index)
+                    }
+
+                    Menu {
+                        id: queueMenu
+                        MenuItem {
+                            text: "播放"
+                            enabled: !entry.missing
+                            onTriggered: player.playQueueRow(entry.index)
+                        }
+                        MenuItem {
+                            text: queueList.selectedRows.length > 1
+                                  ? "添加到播放列表（%1 首）".arg(queueList.selectedRows.length)
+                                  : "添加到播放列表"
+                            enabled: playlists.currentIndex >= 0
+                            onTriggered: addToPlaylistMenu.popup()
+                        }
+                        MenuItem {
+                            text: "从队列移除"
+                            onTriggered: player.removeQueueEntry(entry.index)
+                        }
+
+                        Menu {
+                            id: addToPlaylistMenu
+
+                            // One item per playlist, rebuilt on open so a list
+                            // created a moment ago is already there.
+                            onAboutToShow: {
+                                while (count > 0) removeItem(itemAt(0))
+                                const rows = playlists.targets()
+                                for (let i = 0; i < rows.length; ++i) {
+                                    addItem(playlistEntry.createObject(null, {
+                                        text: rows[i].name,
+                                        targetUid: rows[i].uid
+                                    }))
+                                }
+                                if (count === 0)
+                                    addItem(emptyHint.createObject(null, {}))
+                            }
+
+                            Component {
+                                id: playlistEntry
+                                MenuItem {
+                                    property string targetUid: ""
+                                    onTriggered: playlists.addQueueRows(
+                                                     targetUid,
+                                                     queueList.rowsFor(entry.index))
+                                }
+                            }
+
+                            Component {
+                                id: emptyHint
+                                MenuItem {
+                                    text: "还没有播放列表"
+                                    enabled: false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Label {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: player.queueSize === 0
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            wrapMode: Text.WordWrap
+            text: "队列是空的。在左侧播放列表里双击一首歌开始播放，整张列表就会成为队列。"
+            color: Material.color(Material.Grey, Material.Shade500)
+            font.pixelSize: 11
+        }
+    }
+}
