@@ -73,6 +73,36 @@
 | **Qt for Android** | Android 走原生 Kotlin + Compose，详见 ARCHITECTURE §9 |
 | **Electron / Flutter / .NET MAUI** | Core 是 C++，跨语言边界要穿 FFI，高频位置与频谱更新脆弱；启动体积也不符合"短小精悍" |
 | **Boost** | 我们需要的部分（文件系统、格式化）C++20 标准库已有 |
+| **HuskarUI** | QML 组件库（Ant Design 风格）。**强依赖 Qt 私有头** `QuickPrivate`/`QuickTemplates2Private`/`LabsQmlModelsPrivate`，Qt 上游声明会绑定到特定 Qt 构建版本、可能任意时刻崩溃；`HuskarUIBasic.dll` strip 后 10.6 MB，占 §6 Windows 包预算 27%；常驻 +14.8 MB workingSet / +18.7 MB private；单人维护、65 star（命中 §2 第 2 条）；Ant Design 的 token 体系与 ARCHITECTURE §9 定案的 Material 3 冲突。实测与源码级结论见 §3.4 |
+
+### 3.4 评估过但未引入的组件库
+
+**HuskarUI**（0.7.0.1，MIT，单人维护）。2026-11-29 评估后否决。引入动机不是"缺组件"，而是**降低描述 UI 要求的沟通成本**——用现成的组件名代替散文。
+
+本机实测（Qt 6.12.0 / MinGW 16.2 / D3D11 / 1400×800 窗口）：
+
+| 项 | 结果 |
+| --- | --- |
+| MinGW 构建 | 可编译，240/240 目标通过。作者 CI 以 MSVC 为主，但 `src/CMakeLists.txt` 里有 `if(MINGW) -Wa,-mbig-obj` 兜底，实测有效 |
+| 体积 | `HuskarUIBasic.dll` 34,422,361 B → `strip -s` 后 10,651,648 B。**无 `.debug_*` 段**，差额是 MinGW 链接器写进 COFF 符号表的内容，发布时可剥掉 |
+| 内存 | 对照纯 Qt Quick 基线（同窗口、同后端、仅 Button/Switch/CheckBox/ProgressBar/Text）：workingSet 89.4 → 104.2 MB，private 173.3 → 192.0 MB |
+| 字体 | 只多 1 个字体族（`HuskarUI-Icons`）、+3 个句柄 —— **不会重演 T-B26** 的字体灾难 |
+| 渲染后端 | D3D11 下正常（`QSGRendererInterface::graphicsApi() == 4`）。作者建议的 `setGraphicsApi(OpenGL)` 不必要，与 KNOWN_ISSUES「不改默认后端」无冲突 |
+
+否决理由，按 §2 的四条判据：
+
+1. **§2 第 2 条**：单人维护、65 star。这条判据本来就写着"不用，即使它能用"。
+2. **Qt 私有头**：配置期原样警告 `This project is using headers of the QuickPrivate module and will therefore be tied to this specific Qt module build version. ... may crash at any arbitrary point.` §8 已把"锁定 Qt 次版本"列为应对，但私有头把风险抬高一级：次版本内的小更新也可能失效。
+3. **体积与内存**：占 Windows 包 40 MB 预算的 27%、常驻 private +18.7 MB，换来的只是"组件现成"。
+4. **设计语言冲突**：Ant Design 的 token 体系与 ARCHITECTURE §9 定案的两端 Material 3 冲突。引入它等于推翻已定案的统一设计语言，而 Android 端仍要另写一套——一致性维护成本不减反增。
+
+三条实现层面的限制，源码级确认（**供以后判断是否再考虑同类库时参考**）：
+
+- `HusTreeView.checkedKeys` 把"显式勾选"与"半选"混进同一个集合（`updateKeyCheckState()` 的注释原文「选中和部分选中都视为选中」），拿不到"用户显式勾了哪些节点"。T-C15 需要的正是这个。
+- `HusTableView` 的 `columnWidthProvider` 直接返回 `columns[i].width`，没有"填满剩余宽度"的策略。
+- `HusProgress.percent` 是 0–100（不是 0–1）；环形直径由 `implicitHeight` 决定，显式 `width/height` 不生效。
+
+**结论：借鉴其 token 结构，不引入代码。** 落点为 `apps/windows/qml/Theme.qml`。
 
 ## 4. 必须自己写的部分，以及为什么没有现成轮子
 
@@ -156,18 +186,20 @@
 
 CMake 支持两种方式找到 FFmpeg，**构建时二选一，不能同进程混用**（符号冲突、全局状态冲突）。两者都是链接同一组 4 个库，区别只在怎么定位它们，以及谁负责把 DLL 送到能跑的位置。
 
-**路径 A：`-DMP3_FFMPEG_ROOT=<prefix>`（发布构建用）**
+**默认：`-DMP3_FFMPEG_ROOT=<prefix>`（指向仓库里的音频专用版）**
 
-`core/CMakeLists.txt` 直接从 `<prefix>/lib` 找 `avformat` / `avcodec` / `avutil` / `swresample` 四个 import lib，从 `<prefix>/include` 取头文件，并检查 `<prefix>/include/libavcodec/avcodec.h` 存在（否则报 `FATAL_ERROR`，不静默降级成"没有解码器"）。根 `CMakeLists.txt` 再加一个 `mp3_ffmpeg_runtime` 目标，把 `<prefix>/bin/*.dll` 拷进 `${CMAKE_BINARY_DIR}/bin`。
+根 `CMakeLists.txt` 在 `third_party/ffmpeg-audio/win64/lib` 存在时自动把它填进 `MP3_FFMPEG_ROOT`，所以**默认配置就是用自编译版，不用传任何参数**。想看它到底选了哪个，配置输出里有一行 `FFmpeg backend from MP3_FFMPEG_ROOT=...`。
 
-选它的理由，就是 pkg-config 路缺的两件事：
+`core/CMakeLists.txt` 直接从 `<prefix>/lib` 找 `avformat` / `avcodec` / `avutil` / `swresample` 四个 import lib，从 `<prefix>/include` 取头文件（标成 `SYSTEM`，否则第三方头里的 `-Wold-style-cast` 会污染我们保持干净的编译输出），并检查 `<prefix>/include/libavcodec/avcodec.h` 存在（否则报 `FATAL_ERROR`，不静默降级成"没有解码器"）。根 `CMakeLists.txt` 再加一个 `mp3_ffmpeg_runtime` 目标，把 `<prefix>/bin/*.dll` 拷进 `${CMAKE_BINARY_DIR}/bin`。
+
+选它当默认的理由，就是 pkg-config 路缺的两件事：
 
 1. **版本校验**。文件名 `avcodec-63.dll` 里的 `63` 是 major，`MP3_FFMPEG_ROOT` 分支把它写进链接路径，装错 major 会在配置阶段就失败。pkg-config 路拿不到这个信息（见下）。
 2. **DLL 自动就位**。所有产物都落在 `${CMAKE_BINARY_DIR}/bin`，DLL 不在那里就只能靠 PATH 里的 MSYS2 版本 —— 而 PATH 里那个是另一套构建，混用正是要避免的。
 
-**路径 B：pkg-config（备选，也是不设变量时的默认）**
+**备选：`-DMP3_USE_SYSTEM_FFMPEG=ON`，走 pkg-config**
 
-`core/CMakeLists.txt` 用 `find_package(PkgConfig QUIET)` + `pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET libavformat libavcodec libavutil libswresample)`。pkg-config 读 `.pc` 文件，从中拿 `-I` / `-L` / `-l` 与版本号。
+只在自编译版出问题时用。它会把 `MP3_FFMPEG_ROOT` 强制清空，改由 `find_package(PkgConfig QUIET)` + `pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET libavformat libavcodec libavutil libswresample)` 找系统装的 FFmpeg。pkg-config 读 `.pc` 文件，从中拿 `-I` / `-L` / `-l` 与版本号。
 
 **pkg-config 是什么**：一个"库的自述文件"查询工具。每个库安装时带一个 `<name>.pc` 文本文件，写明自己的版本、头文件目录、库目录、链接参数、依赖的其他库。构建系统不去猜库装在哪，而是问 pkg-config，由它按安装时的记录回答。`.pc` 里通常写成相对 `prefix` 变量的形式：
 
@@ -195,7 +227,7 @@ PKG_CONFIG_PATH="<repo>/third_party/ffmpeg-audio/win64/lib/pkgconfig" \
 
 用 pkg-config 时，DLL 得自己保证在 PATH 上或手动拷过去。
 
-**两条路都验证过**：`ctest` 均为 9/9。major 版本必须与开发期一致（当前 9.x）。
+**两条路都验证过**：`ctest` 均为 11/11，且都是从暂存区的干净导出里跑通的（不是只在开发目录里能编）。major 版本必须与开发期一致（当前 9.x）。
 
 **Windows 端 Qt 用动态链接而不是静态链接：** 静态链接 Qt 需要自己构建整套 Qt（数小时），且会让 GPL 合规更绕（静态链入 GPL 的 Qt）。动态链接的代价是发布时是一棵 DLL 树而不是单个 exe，用安装包或 `windeployqt` + 压缩解决。
 

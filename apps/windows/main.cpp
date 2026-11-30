@@ -5,6 +5,7 @@
 // the engine, registers the one C++ object QML talks to, and shows the window.
 
 #include <QGuiApplication>
+#include <QWindow>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -13,8 +14,10 @@
 #include <QUrl>
 
 #include "cover_provider.h"
+#include "library_controller.h"
 #include "player_controller.h"
 #include "playlist_controller.h"
+#include "single_instance.h"
 
 namespace {
 
@@ -84,6 +87,15 @@ void configure_font_engine()
 
 int main(int argc, char* argv[])
 {
+    // Before anything else, and before Qt exists: a second copy of the player
+    // would open the same database and the same audio endpoint while the first
+    // one is running, and would show an empty queue doing it.  When the slot is
+    // taken, the running window is raised and this process exits silently --
+    // there is nothing for it to do.
+    if (!mp3::claim_single_instance()) {
+        return 0;
+    }
+
     // Before the application object: the platform plugin reads
     // QT_QPA_PLATFORM once, when it is created.
     configure_font_engine();
@@ -123,6 +135,16 @@ int main(int argc, char* argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("playlists"),
                                              &playlist_controller);
 
+    // The library answers "what is in the folders the user chose".  It owns the
+    // folder tree, the scan lifecycle and the browsing queries; the settings
+    // page and the library view are its two clients.  It needs the player to
+    // turn a clicked row into a queue.
+    mp3::LibraryController library_controller;
+    library_controller.setPlayerController(&controller);
+    library_controller.start();
+    engine.rootContext()->setContextProperty(QStringLiteral("library"),
+                                             &library_controller);
+
     const QUrl url(QStringLiteral("qrc:/qt/qml/MusicPlayer3/qml/Main.qml"));
     QObject::connect(
         &engine, &QQmlApplicationEngine::objectCreated, &app,
@@ -136,6 +158,13 @@ int main(int argc, char* argv[])
 
     if (engine.rootObjects().isEmpty()) {
         return -1;
+    }
+
+    // The single-instance guard needs a handle to raise when a later launch asks
+    // for it.  Publishing it after load() rather than before keeps the guard
+    // from ever holding a half-created window.
+    if (auto* root_window = qobject_cast<QWindow*>(engine.rootObjects().constFirst())) {
+        mp3::register_main_window(reinterpret_cast<void*>(root_window->winId()));
     }
 
     return app.exec();

@@ -31,14 +31,14 @@
 | 区域 | 已完成 | 设计已定 | 未开始 | 合计 |
 | --- | --- | --- | --- | --- |
 | A 仓库骨架 | 6 | 0 | 0 | 6 |
-| B 播放内核 | 20 | 2 | 6 | 28 |
-| C 曲库 | 1 | 8 | 7 | 16 |
+| B 播放内核 | 21 | 2 | 6 | 29 |
+| C 曲库 | 3 | 8 | 5 | 16 |
 | D 播放历史与统计 | 0 | 9 | 2 | 11 |
 | E 同步与备份 | 0 | 10 | 4 | 14 |
 | F 智能播放列表（推后到 v0.5+） | 0 | 5 | 3 | 8 |
 | G 歌词 | 0 | 5 | 1 | 6 |
-| H UI 与体验 | 5 | 2 | 9 | 16 |
-| **合计** | **32** | **41** | **32** | **105** |
+| H UI 与体验 | 10 | 2 | 8 | 20 |
+| **合计** | **38** | **41** | **31** | **110** |
 
 > **v0.1「最小可听」已经能跑了**（2026-11-26）：打开一个音频文件，Windows 上能听到声音，能暂停、能拖进度条 seek，全程零 underrun。技术栈是 g++ 16.2 + MSYS2 Qt 6.12 + FFmpeg 9.1 + miniaudio 0.11.26，`ctest` 九个测试套件全绿。
 >
@@ -102,6 +102,7 @@
   已列出 20 种扩展名：mp3/flac/ogg/oga/opus/m4a/mp4/aac/wav/aiff/aif/ape/wv/wma/dsf/mka/m4b/caf/w64/tta。实际能播几种取决于 FFmpeg 编译配置。
   **2026-11-28 用音频专用构建实测**（走 `mp3::create_decoder()`，非直接调 libav*）：flac / mp3 / vorbis(.ogg, .oga) / opus(.opus, .mka) / aac(.m4a, .aac ADTS) / alac(.m4a) / pcm_s16le(.wav) / pcm_s16be(.aiff) / wavpack(.wv) / tta(.tta) / wmav2(.wma) 全部解码成功，帧数与完整版 FFmpeg 逐一相同。
   **`.dff` 已从扩展名列表移除**（2026-11-29）：FFmpeg 9.1 没有 DSDIFF 解复用器（只有 `.dsf`），`libavformat/allformats.c` 里只有 `ff_dsf_demuxer`；`iff` 是 Amiga IFF 不是 DSDIFF。留着这条扩展名等于承诺一个打不开的格式，所以去掉，格式适配记在下面「未定」。`smoke_test` 加了断言钉住「`dff` 不在列表、`dsf` 仍在」。
+  **2026-11-30 新增 `is_file_supported(path)`，按文件头判定**：`is_extension_supported()` 只比字符串、不碰磁盘，一张 JPEG 改名成 `.mp3` 也会通过。新函数读前 16 字节按容器签名分派——`fLaC`/`OggS`/`MAC `/`wvpk`/`TTA1`/`ID3`/`caff`/`RIFF`+`WAVE|W64 `/`FORM`+`AIFF|AIFC`/偏移 4 的 `ftyp` 判为音频；PNG/JPEG/GIF/BMP/TIFF/ZIP/RAR/7z/PDF/RTF/gzip 以及 RIFF 下的 AVI/WEBP、FORM 下的 ILBM 判为拒绝；签名不可判的（裸 ADTS、APE、WavPack、TTA、无标签 MP3）才回退扩展名。实测开销 **0.042 ms/文件**（3000 个合成文件三测 0.045/0.042/0.043），10 万文件约多 4 秒。扫描器 Pass 1 改用它，并且把未勾选子树的判断挪到判文件之前（跳过的目录不该为每个文件付 open 成本）。`smoke_test` 新增 `test_file_signatures()` 16 个夹具，`library_scanner_test` 新增 `test_scan_ignores_misnamed_audio()`（JPEG 扮 `.mp3`、PNG 扮 `.flac` 不计入 `files_seen`）。
 
 - [x] **T-B07 元数据读取（TagLib）**
   已实现（`core/include/mp3/metadata.h` + `core/src/backend/taglib/`）。读标题、艺术家、专辑艺术家、专辑、流派、年份、音轨号、碟号，以及采样率/声道/码率/时长，封面单独按需取（`read_cover()`）。三个实现要点：①**封面不是 `TrackMetadata` 的成员** —— 实测封面 18–42 KB，一万首会白占几百 MB，而几乎没人会看全部行的封面；②Windows 上 `TagLib::FileName` 是 class（内部 `const std::wstring`），`char*` 那支走 ANSI 码页，**UTF-8 路径必失败**（实测 `isNull()==1` + stderr `TagLib: Could not open file`），所以自己写了 `utf8_to_wide()` 转 UTF-16；③`FileName` 既不可默认构造也不可赋值，只能返回临时对象。UI 侧：`PlayerController` 在 GUI 线程同步读（实测 0.06–0.07 ms，换线程只换来生命周期问题），无标签时回落文件名且不报错。
@@ -282,6 +283,16 @@
   **验证**：真实文件现在解出全部 12,940,146 帧并正常结束（改前报错中断）；干净 FLAC/MP3 无回归；`ctest` 9/9 通过。
   仍未做：`Player` 层没有暴露"跳过了几个包"的计数（用户与测试目前无法感知发生过容错）。
 
+- [x] 🧑 **T-B29 只允许一个实例**
+  **问题**：主进程能重复打开多个。两个实例会同时打开同一个 SQLite 文件和同一个 WASAPI 端点，第二个还会以空队列启动——没有一种是有用的状态。
+  **做法（2026-11-29，当天按四点意见重写过一版）**：`apps/windows/single_instance.h` / `.cpp`，`mp3::claim_single_instance()` 在 `main()` 第一行、`QGuiApplication` 构造之前调用（第二个进程不必把 Qt 加载起来再退出）。命名互斥量 `Local\MusicPlayer3.SingleInstance`——`Local\` 限定在登录会话内，同机两个用户各有一个实例，这才是"每用户一个播放器"；用 `Global\` 会让第二个用户的启动静默无效。
+  **主窗口位置用共享内存传，不靠窗口标题猜**：`Local\MusicPlayer3.MainWindow` 里放 `{ pid, window }`，`window` 是 `std::atomic<std::uint64_t>` 存的 HWND（`static_assert(is_always_lock_free)` 兜住平台）。第一个实例创建映射并发布 pid，窗口建好后调 `register_main_window()` 写入句柄。第二个实例只读这两项就能定位窗口——窗口标题是可翻译、可被用户改的东西，不该当身份用。
+  **前台权靠让渡，不靠硬抢**：第二个实例（此时是前台进程）先 `AllowSetForegroundWindow(第一实例 pid)`，再 `SetEvent(Local\MusicPlayer3.Activate)`；第一个实例有一个专用线程等这个事件，收到后 `ShowWindow(SW_RESTORE/SW_SHOW)` + `BringWindowToTop` + `SetForegroundWindow`。这样不依赖 `AttachThreadInput` 那套 hack，也不忽略 `SetForegroundWindow` 的失败——权是该给的时候给的。
+  等待方两个细节：`ResetEvent` 放在等窗口**之前**（等待期间来的新请求会重新置位）；窗口还没建好时最多等 100 × 20 ms（2 s），因为 pid 比窗口先发布，刚启动就再点一次是真实会发生的。
+  **句柄正常关闭**：静态 `GuardLifetime` 析构里置停止标志、`SetEvent` 唤醒等待线程、`join`、`UnmapViewOfFile`、`CloseHandle` 三个句柄、`ReleaseMutex` + `CloseHandle(mutex)`。原先"故意不关"没有必要——互斥量是内核对象，进程被强杀时内核自动关闭该进程的所有句柄，**不会残留导致重启时收到 `ERROR_ALREADY_EXISTS`**（这一点已实测）。
+  创建互斥量本身失败（句柄耗尽、被拒）时**放行**：能启动播放器比拒绝启动有用。
+  **验证**（PowerShell + `user32` 探针）：①正常第二启动 → 退出码 0、前台窗口 pid 等于第一实例、标题 `MusicPlayer3`、实例数 1；②第一实例最小化时启动第二实例 → 被恢复（`IsIconic` 从 True 变 False）；③第一实例刚启动 120 ms 就启动第二实例 → 退出码 0、实例数 1、窗口正常出现；④强杀后立刻重启 → 实例数 1，无 `ERROR_ALREADY_EXISTS`；⑤连发两个第二实例 → 退出码 `0,0`、实例数 1；⑥正常关窗后重启 → 正常。
+  非 Windows 平台返回 `true`（目前只有 Windows 前端调用；可移植实现留给第一个需要它的前端）。
 ---
 
 ## C. 曲库
@@ -448,7 +459,7 @@
   - 测试：新增 `core/tests/library_test.cpp`（9 组）与 `core/tests/text_test.cpp`；`playlist_test.cpp` / `play_queue_store_test.cpp` 改为用真实 WAV fixture（曲库要读文件才能登记）。`ctest` **11/11 通过**。
   - 未做：目录扫描器（T-C14）、`pinyin_key` 填充（T-C12）、`ref_fingerprint` 填充（依赖扫描器）、界面（本轮明确不写 UI）。
 
-- [ ] **T-C14 目录扫描器：文件夹树 → 曲库**
+- [x] **T-C14 目录扫描器：文件夹树 → 曲库**（2026-11-29 完成）
   用户在「音乐文件夹」里添加目录、在树上勾选要扫的部分，点扫描后从勾选的目录递归枚举。`(size, mtime)` 判增量、racy 保护、重命名识别、后台补标签。算法见 §2.8.2 与 T-C03/T-C04/T-C05。
 
   **文件夹树（§2.8.1.1）**
@@ -472,7 +483,15 @@
 
   **不做**：文件系统实时监听（Windows 8 万目录会出问题，Android SAF 不支持）。
 
-- [ ] **T-C15 音乐文件夹设置页：目录树 + 三态勾选 + 手动扫描**
+  **落地情况（2026-11-29）：**
+  - core 新增三个模块。`core/include/mp3/library_folders.h` + `.cpp`：`LibraryFolderRules`（纯内存三态规则，可脱离数据库测试：`is_checked` 按最近显式祖先判定、`state_of` 由子树是否有人不一致算出半选）+ `LibraryFolderStore`（`load` / `set_checked` / `clear`）。`set_checked` 在 `BEGIN IMMEDIATE` 内**先收集再删除**严格后代（游标开着时删行会乱），然后做大小写不敏感的 upsert。`core/include/mp3/settings.h` + `.cpp`：`SettingsStore`，`open()` 时在事务里读或生成 `meta.device_id`（32 位 hex）并写 `schema_version=1`；读缺失行返回默认值而非错误，写走 `INSERT ... ON CONFLICT(key) DO UPDATE` 并带 `updated_at` / `updated_by`。`core/include/mp3/library_scanner.h` + `.cpp`：`LibraryScanner::scan(cancel, progress, result)`。
+  - 扫描分四趟：**Pass 0** 读 `library_folders` 建规则，roots 取"没有显式祖先的显式节点"（不是"已勾选节点"——未勾选父目录下的已勾选子目录只能经父目录到达）；**Pass 1** 迭代枚举，`list_directory` 失败只计 `failed_files` 并跳过该目录（权限问题不能当成"文件全没了"去删半个曲库）；**Pass 2** 单个 `BEGIN IMMEDIATE`：`present` 全置 0 → 路径命中则更新 size/mtime → 否则找 `present=0` 且 `(size,mtime)` 相同的行认改名 → 最后才进 `to_register`；**Pass 3** 新开一个 `LibraryStore` 连接逐个 `register_file()`（不能复用扫描器连接：`register_file()` 自带事务，与外层写锁会撞 busy timeout）；**Pass 4** 刷新 `has_local_file`。
+  - `fs_util` 加 `list_directory`：Windows `FindFirstFileW`，POSIX `opendir`，隐藏项包含在内；返回值区分"列完了"与"中途出错"，调用方不能把部分结果当完整目录。
+  - 进度回调节流：64 次或 100 ms 一次；枚举阶段 `scanPercent` 返回 **-1**（总量未知，界面据此切不确定进度条而不是编一个数）。
+  - 测试 `core/tests/library_scanner_test.cpp` 11 组：路径归一化、三态规则、store 持久化与大小写合并、settings 往返与 device_id 稳定、扫描幂等、改名识别、失效标记、跳过未勾选子树（含"未勾选父目录下勾选深层子目录"）、取消后库不变、无文件夹报错、非音频忽略。
+  - **两个真实缺陷**：①`is_extension_supported()` 比较的是**扩展名**不是文件名，直接传 `entry.name` 会让扫描器一个文件都找不到（2026-11-30 已被 `is_file_supported(path)` 取代，见 T-B06）；②测试辅助函数用 `std::filesystem::current_path()` 得到反斜杠路径，而库的约定是调用方先 `normalize_folder_path()`。
+
+- [x] **T-C15 音乐文件夹设置页：目录树 + 三态勾选 + 手动扫描**（2026-11-29 完成，随设置页）
   用户定案的交互（Windows 与 Android 同一套）：添加音乐文件夹（可多个）→ 新加的默认勾选 → 在树上勾选/取消 → 点扫描。**本轮不写 UI**，本条只记规格。
   1. **树只列目录不列文件**；展开时现读磁盘子目录，**包括隐藏目录**（用户定案）。不做全盘预扫，展开即枚举。
   2. **三态**：勾选（含子树）/ 半选（子树里有例外）/ 未选。点父节点 → 整棵子树跟着变（数据上表现为清空子树内的显式设置后写入父节点）；点子节点 → 只改它自己，父节点自动变成半选或全选。
@@ -481,6 +500,8 @@
   5. **扫描按钮**在页面上，与树同页；扫描中显示进度与「终止」按钮（T-C14 第 14 条）。
   6. 路径归一化按 T-C14 第 6 条（Windows 大小写不敏感、Android 用 SAF document id）。
   7. 页面归属：设置页的「曲库」分项。与 T-B27（设置界面）一起做。
+
+  **落地情况（2026-11-29）：** Windows 端已随设置页做完，见 T-H19。`apps/windows/library_controller.h/.cpp` 提供 `LibraryFolderTreeModel`（懒加载 `QAbstractItemModel`，只列目录、展开时现读磁盘、`CheckStateRole` 显式翻译成 Qt 的三态——`FolderCheckState` 的 partial=2 与 Qt 的 partial=1 数值相反，不能强转）与 `LibraryController`（扫描在 `std::thread` 里跑、进度经 `QMetaObject::invokeMethod` 回主线程、`addFolder`/`removeFolder`/`setFolderChecked`/`startScan`/`cancelScan`/`setScanOnStart`）。Android 端仍待做。
 
 - [ ] **T-C16 设置项：清空曲库**
   用户定案：在「设置」增加一个「清空曲库」，小字描述「删除已登记到曲库的所有条目，不删除源文件」。
@@ -1057,6 +1078,52 @@
   **② 导航**：手机用 Material 3 `NavigationBar`（四个入口：库/播放/搜索/设置，80dp），桌面改成左侧常驻侧栏，**信息架构相同、容器不同**，换设备不用重学。
   **③ 动态取色（Material You）默认关闭**：主色随壁纸变不可接受（品牌色 + 专辑封面本身又是配色源）。设置项 `ui.dynamic_color`，`device` 作用域（壁纸是设备相关的）。开启后动态取色覆盖主色，但**强调色与语义色仍由我们控制**，避免"危险按钮变成绿色"。
 
+- [x] **T-H17 不引入第三方 QML 组件库，只借鉴 token 结构**（🧑 你提的方向，2026-11-29 定案）
+  你提出「UI 要求难描述」，希望借现成组件库的词汇降低沟通成本，并点名 [HuskarUI](https://github.com/mengps/HuskarUI)。评估后**否决引入、采纳其组织方式**：设计规格收成一个 QML 单例 `apps/windows/qml/Theme.qml`，控件只引用 token 不写字面量，继续用 Material Dense。
+  否决依据（按 [DEPENDENCIES.md](DEPENDENCIES.md) §2 的四条判据）：①**单人维护、65 star**——该判据原文就是"不用，即使它能用"；②**强依赖 Qt 私有头** `QuickPrivate`/`QuickTemplates2Private`/`LabsQmlModelsPrivate`，Qt 上游原文警告"绑定到特定 Qt 构建版本、可能任意时刻崩溃"，§8 的"锁定 Qt 次版本"应对不了这个；③**体积与内存**：`HuskarUIBasic.dll` strip 后 10.6 MB（占 Windows 包 40 MB 预算 27%）、常驻 private +18.7 MB；④**设计语言冲突**：Ant Design token 体系与 T-H16 ① 定案的两端 Material 3 冲突，引入等于推翻定案，而 Android 端仍要另写，一致性成本不减反增。
+  **本机实测**（Qt 6.12.0 / MinGW 16.2 / D3D11）：MinGW 能编译（`-Wa,-mbig-obj` 兜底）；D3D11 渲染正常（作者建议的 `setGraphicsApi(OpenGL)` 不必要，与 KNOWN_ISSUES 无冲突）；字体只多 1 族 3 句柄，**不会重演 T-B26**。完整数字见 [DEPENDENCIES.md](DEPENDENCIES.md) §3.4。
+  **三条源码级限制**（供以后判断同类库时参考）：`HusTreeView.checkedKeys` 把"显式勾选"与"半选"混进同一集合（`updateKeyCheckState()` 注释原文「选中和部分选中都视为选中」），拿不到"用户显式勾了哪些节点"——而 T-C15 需要的正是这个；`HusTableView.columnWidthProvider` 直接返回固定 `width`，没有填满剩余宽度的策略；`HusProgress.percent` 是 0–100，且环形直径由 `implicitHeight` 决定，显式 `width/height` 不生效。
+
+- [x] **T-H18 设计 token 单例落地**（2026-11-29）
+  `apps/windows/qml/Theme.qml`，`pragma Singleton`，237 行。现有 5 个 QML 文件（`Main.qml`、`NowPlayingBar.qml`、`PlaylistPanel.qml`、`QueuePanel.qml`、`SeekSlider.qml`）全部改为引用 token，文件里不再出现 `Material.color(...)`、`Material.Shade*`、`font.pixelSize: <数字>`、字面 hex 或 `Qt.rgba(accent, α)`。
+  **分组**：accent（可写 `seed` + 派生）、surfaces、borders、文字六级、语义四色（error/success/warning/info）、focus ring、scrim、radius 两级、spacing 五级、字号十一级、字体族三支、动效三时长三曲线、elevation 五级、`isDark` 镜像。
+  **两条不变式**：①颜色要么是 Material 色板步，要么是 Material 3 role 色——role 色按定义是固定值，是文件里唯一允许的字面 hex；②只收"已有人用"或"下一屏规格明确要用"的 token，避免变成第二份无约束的规格。
+  **像素级回归**：迁移前后同尺寸截图（1826×1191，DPI 2×）逐像素比对，内容区 `diff>3` 的像素数为 0（全图差异 392 像素、最大通道差 2，全在抗锯齿级）。证明"翻译而非发挥"。
+  **Qt 缺陷绕行**：`easing.bezierCurve` 在 Qt 6.12.1 的 QML 里赋值无效，三个曲线 token 改用最接近 M3 目标的命名曲线（`OutCubic`/`OutExpo`/`InCubic`，全区间最大误差 0.132/0.155/0.046）。详见 [KNOWN_ISSUES.md](KNOWN_ISSUES.md) 第 2 条。
+  **踩坑**：`qt_add_qml_module()` 之前必须 `set_source_files_properties(... PROPERTIES QT_QML_SINGLETON_TYPE TRUE)`；放在之后不报错，但生成的 `qmldir` 不会写 `singleton`，QML 侧报 "Theme is not a type"。
+
+- [x] **T-H19 设置页（Windows 单页 + 顶部标签分第一层级）**（2026-11-29）
+  按你给的完整布局做成一个整窗页面：`apps/windows/qml/SettingsPage.qml`（约 640 行）+ `apps/windows/qml/SettingsRow.qml`（行组件）。工具栏「设置」按钮或 `Ctrl+,` 打开，`Esc` 或返回箭头关闭；`Main.qml` 用 `Loader` 懒加载（树要读磁盘，不打开就不建）。
+  **结构**：顶部 `TabBar` 七个第一层级——外观 / 播放模式 / 曲库 / 输出 / 备份 / 其他 / 关于；标签下一行小字是该层级当前状态（「当前的主题：暗色」「已添加 2 个文件夹」「当前的输出模式：共享」「上次备份成功的时间：从未备份」），播放模式与关于按你的要求留空占位。**只有这一层，不再往下套**。
+  **曲库节是唯一接通后端的**：三态目录树（`TreeView` + 自定义 `TreeViewDelegate`，`contentItem` 里放 `CheckBox{tristate:true}` + 标签，点击走 `MouseArea` 调 `library.setFolderChecked()`——状态由模型拥有，不由控件拥有）、「添加文件夹」走 `FolderDialog`、立即扫描/终止、进度条（`scanPercent < 0` 时 `indeterminate: true`）、「启动时扫描曲库变更」开关（写 `settings` 表 `library.scan_on_start`，device 作用域）。其余各节按你给的条目全部列出，未实现的标 `TODO` 角标并把控件置灰。
+  **两个渲染缺陷**（都靠截图逐像素定位）：
+  1. `TreeViewDelegate` 的行背景由 Material 的 `shade(Material.background, ...)` 算出，那是按亮色主题设计的调色板，在深色底上算成近黑 `(2,2,2)`，与容器 `(66,66,66)` 差一大截；且只铺到文字右侧。改为自己给 `background`：选中 `Theme.colorRowSelected`、其余 `transparent`，行高 34。
+  2. 第一层级提示语原本数的是 `library_folders` 的**行数**，而取消一个子目录也会写一行显式记录，于是「添加 2 个文件夹、取消 1 个子目录」会显示「已添加 3 个文件夹」。改成数树的**顶层行数**（`LibraryFolderTreeModel::rootCount()`）。
+  **`LibraryController` 的 QML 接口**：原来只有普通 getter，QML 侧建不了绑定，补了 10 个 `Q_PROPERTY`（`available`/`folders`/`scanning`/`scanPercent`/`scanStatus`/`scanOnStart`/`hasFolders`/`folderCount`/`lastError`/`storagePath`）；多个 getter 共用一个 notify 信号是有意的——扫描区块整体重绘。
+  **验证**（截图 + 直接查库）：`test_music` 两首 → 扫描报「新增 2 首」、`tracks=2`、`track_files=2`；建 `tree_test/{A,B}` 后取消 B → 父节点变半选减号、扫描只进 A（`track_files` 里出现 `tree_test/A/...`、没有 `tree_test/B/...`）；`library.scan_on_start` 写库为 `device` 作用域、重启后开关仍为开；`FolderDialog` 能弹出（是原生目录选择器，非 Qt 自绘）。应用运行无 QML 报错。
+  **未做**：外观/播放模式/输出/备份/其他/关于六节的真实功能（已列 TODO）；Android 端设置多页面层级；「清空曲库」（T-C16）。
+
+- [x] **T-H20 主界面重排：左栏分类导航 + 曲目表 + 星级列**（2026-11-30）
+  按你给的草图（见 [UI.md](UI.md)）把主界面从「大幅封面 + 底部播放条」改成「左栏导航 + 右栏曲目表」。七列：标题 / 艺术家 / 专辑 / 年份 / 星级 / 格式 / 时长。
+  **新增 QML**：`LibraryNav.qml`（左栏 232 px，三段：九个分类 → 四个页面 → 设置）、`TrackTable.qml`（手写表格，不用 `TableView`）。`Main.qml` 整体重写，删掉旧的 `sidebarVisible`/`sidebarPage`/`artworkArea`/`ToolBar` 整套。
+  **不用 `TableView` 的理由**：它要带整套 QtQuick.Controls 模型 API 且每格一个 delegate，而本表每行一个 `Row` 就够；行高 26 px 让 420 px 高的窗口仍能显示十几行。顺带天然避开 `TreeViewDelegate` 行背景在深色底上算成近黑的那个坑（T-H19 缺陷 1）。
+  **列宽只有一处来源**：`TrackTable.qml` 的 `columns` 数组 + `columnWidth(index)`，表头与每行都调它。此前行 delegate 自己写死了一套合计 1.07 的系数而表头用 1.00，两者差 7%，表头与行永远错位、最后一列被挤出窗口——这是本轮靠截图发现的真实缺陷。
+  **窄窗口降列**：窗口最小 720 px，左栏占 232 后只剩约 460。先给四个必备列（标题/艺术家/专辑/时长）各留 `min`，剩余空间按比例分；不够时按 `drop` 顺序放弃 格式 → 年份 → 星级。理由：宁可少一列，也不要一列只剩「2..」，更不能把所有列一起挤薄把时长推出右边界。已在 724×500 验证：格式列消失、时长完整。
+  **评星级**：五颗星，实心=已得分、空心=未得（不用五颗实心灰星，那会被读成「五星」）。点第 N 颗给 N 星，点当前值清零。0–5 存 `track_ratings`，键是 `fingerprint` 而非 `track_id`，文件移动或库重建后评分不丢。
+  **两个 QML 踩坑**：①内层 `Repeater { model: 5 }` 的 `model` 会遮蔽轨道模型，行 delegate 需加 `readonly property int rowRating: model.trackRating` 供内层引用；②`z` 只在同一父级内排序，星级格若与覆盖整行的 `MouseArea` 不同父级，`z` 再大也拿不到点击——必须把命中的 `MouseArea` 声明成整行 `MouseArea` 的**同级兄弟且放在它之后**。
+  **`PlaylistPanel.qml` 的 8 条 TypeError**：启动时 `playlists.*` 在控制器就绪前被求值。根节点加 5 个空安全镜像属性（`listModel`/`itemModel`/`listAvailable`/`listError`/`listName`），8 处绑定改用它；方法调用不改（只在交互处理器里跑，那时控制器一定已就绪）。
+  总览 36/41/31 → **37/41/31**（新增 T-H20，共 109 条）。
+
+- [x] **T-H21 曲目表与左栏的十项交互改造**（2026-11-30）
+  逐条对应你给的十条。**①滚轮分页**：一页 200 首，原本只在 `!moving && atYEnd` 加载——滚轮滚动时 `moving` 为真所以不加载，停下后 `contentY` 不再变、回调也不再触发，于是「滚轮滚不动、拖滚动条还能再滚一段」；改为「接近末尾即加载」（提前 3 行，行数不足一屏时立即要下一页）+ 五个触发入口，并用 `Qt.callLater` 延后一拍（同步 append 会从模型自己的插入通知里重入，QML 报 `model` 绑定循环）。**②列宽拖动/显隐列**：列头右边缘 7 px 热区拖动改宽、双击复位，宽度按列名 key 存 `widthOverrides`；拖动用 `mapToItem(null,...)` 的窗口坐标算差值，用 `mouse.x` 会因热区自身 x 依赖宽度而形成反馈回路。列头右键菜单勾选显隐列，不允许关掉最后一列。**③文件夹树去复选框**：勾选是配置问题，只在「设置→曲库」回答一次；浏览栏再放一个控件就有两个写 `library_folders` 的地方，且「看这个文件夹」的单击会悄悄把目录移出曲库。改为未勾选灰显 + 单击浏览。**④艺术家/专辑/艺术家专辑改右栏层次展开**：新增 `GroupTree.qml`（`kind` 0/1/2 三种形态），左栏这三项只切右栏、不再下钻；靠 `GroupKind::ArtistAlbum`（一行一个「专辑,演奏艺术家」对，`detail` 是艺术家名）做两层结构而不必二次查询。**⑤播放列表项在左栏自下而上展开**：`ListView.verticalLayoutDirection: BottomToTop`，挂在「播放列表」行上方，高度上限左栏 35%，无列表时高度为 0。**⑥左栏全部单击**。**⑦删掉曲目表工具栏的「随机/顺序」与「列表循环」**（`NowPlayingBar` 已有两个按钮，S/R 快捷键仍在）。**⑧曲目表右键菜单 + 多选 + 删除、队列右键菜单改造**。**⑨设置页在「启动时扫描」与「清空曲库」之间加「可从磁盘中删除」TODO 行**。**⑩删左栏「搜索」**（搜索框仍在曲目表工具栏，Ctrl+F 可聚焦；搜索是叠加在当前分类上的谓词，不需要单独入口）。
+  **⑧ 的细节**：曲目表右键菜单为 播放 / 添加到播放队列 / 添加到播放列表▸ / 多选 / 从曲库删除；「多选」是模式而非永久状态（进入后出现复选框列与三态全选框，单击只切换选中不播放，否则挑三首的途中会放三次歌）；删除弹手写遮罩确认框，正文写明音频文件不会被删除。队列右键菜单为 添加到播放列表▸ / 多选 / 从队列移除——**删掉「播放」**，因为单击一行就是播放。
+  **「两个添加到播放列表」的真因**：Material 把带 `title` 的子 `Menu` 渲染成一个菜单项，`QueuePanel.qml` 外面又套了一个同名 `MenuItem`，于是出现两行同样的字。删掉外层 `MenuItem` 即可。
+  **删除的 core 地基**：`LibraryStore::delete_tracks()` 就是对 `tracks` 的一次普通 `DELETE`——**没有墓碑**（`docs/DATA_MODEL.md` §2.4：曲库不参与同步，没有另一端需要被通知）。级联删掉 `track_files` / `track_artists` / `tracks_search`；播放列表条目因为 `track_id` 是 `ON DELETE SET NULL` 而保留、退回 `ref_*` 显示。**由此带来的后果是诚实的**：音频文件还在磁盘上，下次扫描会把它重新登记，所以「从曲库删除」是一个视图级动作，除非调用方连文件一起删。
+  **Material `Dialog` 的 `implicitHeight` 绑定循环**：它的高度来自内容，而换行 `Text` 的宽度又由那个高度决定，两者互喂永不收敛（给 `contentItem` 设 `width` 无效）。改手写遮罩，面板高度来自 column 的 `implicitHeight`、column 宽度来自面板的固定宽度，没有自引用。
+  **另一个真实 bug（截图发现）**：列显隐菜单点已勾选的列没反应——`MenuItem` 是 `checkable: true`，Material 会在 `onTriggered` **之前**翻转自己的 `checked`，所以 `!checked` 读到的是翻转后的值。改为向表格问真相：`!table.columnVisible(model.index)`。
+  新增验收脚本 `rclick.ps1`（右键）、`drag.ps1`（拖动，必须发移动事件流不是瞬移）、`crop.ps1`、`findband.ps1`、`wheel.ps1`（滚轮）。量分隔条坐标的办法：临时把 7 px 热区涂成 `#FF0000` 截图扫像素，验证完改回。
+  总览 37/41/31 → **38/41/31**（新增 T-H21，共 110 条）。
+
 ---
 
 ## I. 明确不做
@@ -1157,3 +1224,10 @@
 | 2026-11-29 | **T-B28 解码器容错落地**（方案 A：跳过坏包、不 flush、连续 32 次才判错）：改 `core/src/backend/ffmpeg/ffmpeg_decoder.cpp` 的 `decode_some()` 两处错误分支，新增 `kMaxConsecutiveDecodeErrors = 32` 与 `consecutive_errors_`（拿到帧即清零），`close()`/`seek()` 复位。**不调 `avcodec_flush_buffers()` 的理由是实测**：AAC 这类有跨帧重叠相加状态的编码，flush 后在接缝产生 2048 样本、最大差 0.129（约 -18 dBFS）的突变，是可听的咔嗒；FLAC/ALAC/TTA/WavPack 不受影响；ffmpeg CLI 自己也不 flush。**上限的理由**：半坏文件会产生几百次连续失败，无上限就空转并播出噪音，实测半坏 22 MB FLAC 在 18 块后报错。新增回归测试 `test_damaged_packet_does_not_end_track()`，fixture 内嵌在 `core/tests/test_flac.h`（1310 s / 100 Hz FLAC 剥 PADDING 后 1758 B、128 帧），改前会在第 24 帧停住。验证：真实坏文件现在解出全部 12,940,146 帧并正常结束，干净 FLAC/MP3 无回归，`ctest` 9/9。总览 30/42/30 → 31/41/30（102 条不变） |
 | 2026-11-29 | **曲库核心落地，播放列表与播放队列接入曲库**（T-C13 完成前半，新增 T-C14）：新增 `core/include/mp3/library.h` + `core/src/library.cpp`（`LibraryStore`，建 `artists`/`albums`/`tracks`/`track_files`/`track_artists`/`tracks_search` 六张表），`register_file()` 两步——命中 `track_files.file_path` 直接返回、不读盘；否则算指纹 → 读标签 → 按需建 artists/albums → 插 tracks + `track_artists` + `tracks_search` → 插/更新 `track_files`，整段一个事务。schema 抽到 `core/src/library_schema.h`，三个 store 共用一个库文件、谁先开都跑同一段 SQL。播放列表：`playlist_items.track_id` 加 `REFERENCES tracks(id) ON DELETE SET NULL`，`list_items()` 改 `LEFT JOIN tracks/artists/albums` 读标签并以 `COALESCE(t.title, i.ref_title, '')` 退回 `ref_*` 兜底（LEFT 而非 INNER，保证本机没有这首时条目不消失）；`add_item` 无路径直接失败，`add_items` 先廉价过滤再逐个登记、失败计入新增的 `AddItemsResult::unregistered` 并跳过。**登记必须在调用方 `BEGIN IMMEDIATE` 之前**——library 是同一库文件的第二个连接，事务内登记会阻塞在自己的锁上直到 busy timeout。播放队列：`play_queue.track_id` 改为**可空** `ON DELETE SET NULL`（早期写的 `NOT NULL` + `CASCADE` 会让文件被移走的旧条目从队列里消失），`play_queue_sources` 只留 `(entry_uid, path)`，旧库走 `migrate()`（`PRAGMA foreign_keys` 不能在事务内改，所以关外键 → 建新表搬数据 → DROP + RENAME → 提交 → 恢复外键）；`load()` 对 `track_id` 为空的旧条目调 `register_file()` 重新登记并写回，新增 `describe()` 供调用方建条目（标签只从曲库来）。应用层：`make_queue_entry()` 不再自己 `read_metadata`，改走 `describe()`（store 没开时降级为无标签条目）；`queue_model.cpp` 的 `missing` 改为 `track_id == 0` 或 `!exists(path)`；`addQueueRows()` 只传路径；`main.cpp` 删掉命令行打开文件的整段解析与 `openInitialFile()`（T-C13 规则 9）。配套底层：`fs_util` 加 `file_stat()`（不打开文件拿 `(size, mtime_ms)`）、`text_normalize`（utf8proc NFC/NFKC/casefold + 20902 字拼音表 411 音节）、`sha256`（自带实现，让曲库能无 FFmpeg 编译）、`fingerprint`（容器感知音频区间 + 头尾 256 KiB；OGG 改为按 page 拼接 payload 的逻辑流取窗口，修掉了 page header 混进哈希的缺陷）。测试：新增 `core/tests/library_test.cpp`（9 组）、`text_test.cpp`（10 组，含 OGG 同音频不同 serial 同指纹），`playlist_test.cpp`/`play_queue_store_test.cpp` 改用真实 WAV fixture。`ctest` **11/11 通过**。总览 31/42/29 → 32/41/30（新增 T-C14，共 103 条） |
 | 2026-11-29 | **音乐文件夹改成"树 + 三态勾选"，新增 T-C15/T-C16**：曲库的目录配置从 `settings` 里的字符串数组 `library.folders` 改成独立表 `library_folders(path PK, checked, added_at)`，**只存显式设置过的节点**，生效状态按最长前缀匹配算；勾选/取消一个节点时清空子树内的显式设置，所以"勾选父节点 → 深层全部跟着勾选"在数据上字面成立；允许父节点取消后子节点再单独勾选。`library.scan_subfolders` 设置项随之删除（被勾选取代），`library.scan_on_start` 保留但默认关。树节点不入库、展开时现读磁盘（**包括隐藏目录**），两端组件分别是 Qt `TreeView`+`CheckBox{tristate:true}` 与 Compose `LazyColumn`+`TriStateCheckbox`，都不引第三方树库。取消勾选一个目录 = 它下面的文件标成不在场（`present=0`、`has_local_file=0`、界面灰条），`tracks` 行不删。扫描算法第 1 步改为"按勾选树枚举、遇显式取消跳过整棵子树"。新增 **T-C15**（音乐文件夹设置页：目录树 + 三态勾选 + 手动扫描，本轮不写 UI 只记规格）与 **T-C16**（设置项「清空曲库」：删曲库六张表、保留 `library_folders` 与播放列表/队列条目、二次确认、`VACUUM`）。T-C14 从 6 条重写为 15 条。DATA_MODEL 新增 §2.8.1.1，§2.8.1/§2.8.2/§8/§9 同步。总览 103 → **105** 条 |
+| 2026-11-29 | **只允许一个实例（T-B29）+ FFmpeg 默认用仓库内的自编译版**：新增 `apps/windows/single_instance.h/.cpp`，`mp3::claim_single_instance()` 在 `main()` 第一行、`QGuiApplication` 之前调用；命名互斥量 `Local\MusicPlayer3.SingleInstance`（`Local\` 限定登录会话，同机两个用户各一个实例）。**同天按四点意见重写**：主窗口位置改用共享内存 `Local\MusicPlayer3.MainWindow` 传（`{ pid, std::atomic<std::uint64_t> window }`，不再用 `EnumWindows` 按标题前缀猜窗口）；前台权改成让渡——第二实例先 `AllowSetForegroundWindow(pid)` 再 `SetEvent` 通知，第一实例专用线程收到后恢复并前置（不再靠 `AttachThreadInput`，也不忽略 `SetForegroundWindow` 返回值）；句柄改成正常关闭（静态 `GuardLifetime` 析构里 `join` 线程、`UnmapViewOfFile`、`CloseHandle`）——互斥量是内核对象，进程被强杀时内核自动关所有句柄，不会残留导致重启时 `ERROR_ALREADY_EXISTS`（已实测）；创建互斥量失败时放行（能启动比拒绝启动有用）。验证六项：正常第二启动、第一实例最小化时被恢复、第一实例启动 120 ms 内再启动、强杀后立即重启、连发两个第二实例、正常关窗后重启。构建侧：根 `CMakeLists.txt` 新增 `MP3_USE_SYSTEM_FFMPEG` 选项（默认 OFF），`third_party/ffmpeg-audio/win64/lib` 存在时**自动**把 `MP3_FFMPEG_ROOT` 指向它，所以默认配置就用自编译版、不用传参数；`MP3_USE_SYSTEM_FFMPEG=ON` 强制清空该变量回退 pkg-config。`core/CMakeLists.txt` 把 vendored 头目录标成 `SYSTEM`，否则第三方头里的 `-Wold-style-cast` 会污染编译输出。删除多余的 `build-audio/` 构建目录（29 MB），现在只有 `build/`。README 与 DEPENDENCIES §6.1 同步：FFmpeg 不需要单独安装、只有一条构建路径、程序只允许一个实例。总览 32/41/32 → 33/41/32（新增 T-B29，共 106 条） |
+| 2026-11-29 | **不引入 HuskarUI，只借鉴其 token 结构**（新增 T-H17）：你先提出「UI 要求难描述」，希望借现成组件库的词汇降低沟通成本，并点名 HuskarUI。做了完整可行性验证——`git clone --recursive` 到 `D:\Existent\DSH_TOOL\HuskarUI`、MinGW 编译 240/240 通过、安装到独立前缀、搭 demo 工程抓截图、与纯 Qt Quick 基线做内存/句柄/字体族对照。**结论是不引入，改为把这套 token 组织方式落成 `apps/windows/qml/Theme.qml`**。四条否决依据：①单人维护 + 65 star，命中 DEPENDENCIES §2 第 2 条原文"不用，即使它能用"；②强依赖 Qt 私有头 `QuickPrivate`/`QuickTemplates2Private`/`LabsQmlModelsPrivate`，配置期原样打印 "tied to this specific Qt module build version ... may crash at any arbitrary point"，§8 的"锁定 Qt 次版本"兜不住；③`HuskarUIBasic.dll` strip 后 10.6 MB 占 Windows 包 40 MB 预算 27%、常驻 private +18.7 MB（基线 workingSet 89.4→104.2 MB、private 173.3→192.0 MB）；④Ant Design token 体系与 T-H16 ① 定案的两端 Material 3 冲突，引入等于推翻定案且 Android 端仍要另写。**顺带确认了两件原本担心的事**：D3D11 后端下渲染正常（作者建议的 OpenGL 不必要，与 KNOWN_ISSUES「不改默认后端」无冲突）；字体只多 1 族 3 句柄，不会重演 T-B26。**三条源码级限制记进文档备查**：`HusTreeView.checkedKeys` 混同"显式勾选"与"半选"（拿不到用户显式勾了哪些节点，正是 T-C15 需要的）、`HusTableView` 列宽无伸缩策略、`HusProgress.percent` 是 0–100 且环形直径由 `implicitHeight` 决定。总览 33/41/32 → 34/41/32（新增 T-H17，共 107 条） |
+| 2026-11-29 | **设计 token 单例落地**（新增 T-H18）：新建 `apps/windows/qml/Theme.qml`（`pragma Singleton`，237 行），把 T-H17 采纳的 token 组织方式写成 Windows 端的唯一设计规格来源。现有 5 个 QML 全部改为引用 token，`Material.color(...)`/`Material.Shade*`/`font.pixelSize: <数字>`/字面 hex/`Qt.rgba(accent, α)` 在 qml 目录下清零。按你提的九点补齐：①字号阶梯外增 `lineHeightFor(px)`（公式 `(px+8)/px`，取自 HuskarUI `generateFontLineHeight`）与三档字重；②动效三时长 + 三曲线；③正文字体族 `fontFamilyBody: "Segoe UI"`；④`seed` 改可写，accent 派生 token 全是绑定；⑤语义四色 + focus ring + scrim；⑥elevation 五级（阴影几何不可 token 化，只命名层级）；⑦`isDark` 镜像（按你的决定只加 token 不接 UI）；⑧修掉头部"全部派生自色板"与实际存在 role 色 hex 的矛盾；⑨`0.24`/`0.22` 合并为 `colorRowSelected`（三个调用点：播放列表选中行、播放列表内曲目选中行、队列行选中）。**像素级回归**：迁移前后 1826×1191 截图逐像素比对，内容区 `diff>3` 像素数 0、最大通道差 2。**Qt 6.12.1 缺陷**：QML `easing.bezierCurve` 赋值无效（读回空数组、动画等同 Linear；同曲线 C++ `addCubicBezierSegment` 正常，故缺陷在 `QQmlEasingValueType`），三个曲线 token 改用最接近 M3 目标的命名曲线 `OutCubic`/`OutExpo`/`InCubic`（最大误差 0.132/0.155/0.046），已记入 KNOWN_ISSUES 第 2 条。**踩坑**：`set_source_files_properties(... QT_QML_SINGLETON_TYPE TRUE)` 必须在 `qt_add_qml_module()` 之前，否则 qmldir 不写 `singleton`。总览 34/41/32 → 35/41/32（新增 T-H18，共 108 条） |
+| 2026-11-29 | **设置页 + 曲库扫描器落地**（T-C14/T-C15 完成，新增 T-H19）：core 侧新增 `library_folders`（三态规则 + 显式节点存储）、`settings`（`SettingsStore`，`meta.device_id` 首次生成后稳定）、`library_scanner`（四趟：枚举 → 单事务核对 → 逐文件登记 → 刷新 `has_local_file`；重命名识别排在插入之前、枚举阶段进度返回 -1 表示不确定、取消不是错误）与 `fs_util::list_directory`；测试 `library_scanner_test` 11 组全过。Windows 侧新增 `LibraryController`（懒加载目录树模型 + 后台扫描线程 + 10 个 `Q_PROPERTY`）与设置页 `SettingsPage.qml`（七个第一层级标签 + 状态小字 + 未实现项 TODO 角标），曲库节接通三态树、`FolderDialog`、立即扫描/终止、启动时扫描开关。**截图定位到两个真实缺陷**：`TreeViewDelegate` 的行背景由 Material 的 `shade()` 按亮色调色板算出、在深色底上变成近黑 `(2,2,2)`（改为自绘 background）；第一层级提示语数的是 `library_folders` 行数，取消子目录也会加一行，于是显示「已添加 3 个文件夹」（改为数树顶层行数）。端到端验证：扫描两首入库、取消子目录后父节点半选且扫描跳过该子树、`scan_on_start` 重启后仍为开。总览 35/41/32 → 36/41/31（T-C14/T-C15 转已完成，新增 T-H19，共 108 条） |
+| 2026-11-30 | **设置页内存/字体与文件头判定三件事**（无新条目）：①**字体**：主窗口 QML 从不设 `font.family`，实际用 Qt 默认族 `Microsoft YaHei UI`；设置页却显式引 `Theme.fontFamilyBody`（= `Segoe UI`）13 处，两页字体不同。删掉这 13 处显式声明，截图 `font_main.png`/`font_settings.png` 确认一致。**教训**：`Theme.qml` 里定义 `fontFamilyBody: "Segoe UI"` 时我曾说它与默认一致、零视觉变化，实际默认族是 `Microsoft YaHei UI`。②**内存**：打开设置页常驻 +18~19 MB（working set 94.6→116.1，句柄 805→808），反复开关不再增长，不是泄漏。逐项排除了 Dialogs/TreeView 模块、字形图集、新增 DLL、elevation 层、字体回退，以及"切 OpenGL"（基线反高 86 MB）。主因是外壳固定 5.2 MB（含 `FolderDialog` 2.9 MB）+ 标签内容约 13 MB（第一个 `ComboBox` 一次性 +12 MB / +96 handles）。已把 7 个标签页改成 `Loader` 惰性建页，常驻从 +60 MB 压到 +18~19 MB，到此为止，记入 KNOWN_ISSUES 第 3 条。③**文件头判定**：新增 `is_file_supported(path)`，读前 16 字节按容器签名分派、签名不可判才回退扩展名；扫描器 Pass 1 改用它，并把未勾选子树判断挪到判文件之前。实测 0.042 ms/文件（3000 文件三测），10 万文件约多 4 秒。`smoke_test` 新增 16 个夹具、`library_scanner_test` 新增 1 组。**踩坑**：测试夹具不能用带 `\x00` 的 C 字面量拼字节——`\x00A` 会被贪婪解析成 0x0A，且 `const char* + std::string` 在首个 NUL 处截断，改用 `std::string(4, '\x00')` 与 `bytes({...})` lambda。总览不变（仍 36/41/31，共 108 条） |
+| 2026-11-30 | **主界面重排：左栏分类导航 + 曲目表 + 星级列**（新增 T-H20）：按你给的草图把主界面从「大幅封面 + 底部播放条」改成「左栏导航 + 右栏曲目表」。新增 `apps/windows/qml/LibraryNav.qml`（232 px，三段：九个分类 → 四个页面 → 设置，中部按分类换成对应分组列表）与 `TrackTable.qml`（手写表格，七列：标题/艺术家/专辑/年份/星级/格式/时长；不用 `TableView`，因为它要带整套模型 API 且每格一个 delegate，而行高 26 px 的本表每行一个 `Row` 就够，420 px 高的窗口仍能显示十几行）。`Main.qml` 整体重写，删掉旧的 `sidebarVisible`/`sidebarPage`/`artworkArea`/`ToolBar`；窗口改 1080×640、最小 720×420。**列宽改成单一来源**：`columns` 数组 + `columnWidth(index)`，表头与每行都调它——此前行 delegate 自己写死合计 1.07 的系数而表头用 1.00，差 7% 导致表头与行永远错位、最后一列被挤出窗口（靠截图发现）。**窄窗口降列**：先给四个必备列留 `min`，剩余空间按比例分，不够时按 `drop` 顺序放弃 格式 → 年份 → 星级，724×500 实测格式列消失而时长完整。**评星级**：实心=已得分、空心=未得（五颗实心灰星会被读成「五星」），点第 N 颗给 N 星、点当前值清零；0–5 存 `track_ratings`，键是 `fingerprint` 故文件移动或库重建后评分不丢，已实测落库 rating=5 → 再点归 0。**QML 两个坑**：内层 `Repeater { model: 5 }` 会遮蔽轨道模型的 `model`（行 delegate 需 `readonly property int rowRating: model.trackRating`）；`z` 只在同一父级内排序，星级命中的 `MouseArea` 必须是整行 `MouseArea` 的同级兄弟且声明在其之后，否则永远收不到点击。同一轮修掉 `PlaylistPanel.qml` 启动时 8 条 `Cannot read property ... of null`（根节点加 5 个空安全镜像属性，方法调用不守卫）。`docs/UI.md` 从只有草图重写为「草图 + 实现说明」。12 个测试全绿。总览 36/41/31 → 37/41/31（新增 T-H20，共 109 条） |
+| 2026-11-30 | **曲目表与左栏十项交互改造**（新增 T-H21）：①滚轮分页改为「接近末尾即加载」+ 五个触发入口，并用 `Qt.callLater` 躲开模型插入通知内的重入（原 `!moving && atYEnd` 在滚轮下永不成立，于是只有拖滚动条能加载）；②列头 7 px 热区拖动改宽、双击复位、右键勾选显隐列，宽度按列名 key 存 `widthOverrides`，拖动用窗口坐标避免热区自身 x 的自反馈；③文件夹树去掉复选框改为未勾选灰显 + 单击浏览（勾选只在「设置→曲库」回答一次，否则会出现两个写 `library_folders` 的地方，且浏览会被误改配置）；④新增 `GroupTree.qml`（`kind` 0/1/2）把艺术家/专辑/艺术家专辑改到右栏层次展开，靠 `GroupKind::ArtistAlbum` 的「专辑,演奏艺术家」对免掉二次查询；⑤左栏播放列表项用 `verticalLayoutDirection: BottomToTop` 挂在「播放列表」行上方、无列表时高度为 0；⑥左栏全部单击；⑦删掉曲目表工具栏的随机/顺序与循环（`NowPlayingBar` 已有）；⑨设置页加「可从磁盘中删除」TODO 行；⑩删左栏「搜索」（搜索框留在工具栏，Ctrl+F 可聚焦，搜索是叠加在当前分类上的谓词）。⑧曲目表右键菜单五项 + 多选模式 + 手写遮罩删除确认框，队列右键菜单删「播放」、去重「添加到播放列表」、加「多选」。**「两个添加到播放列表」的真因**是 Material 把带 `title` 的子 `Menu` 渲染成菜单项而外面又套了同名 `MenuItem`。**core 地基**：`LibraryStore::delete_tracks()` 就是对 `tracks` 的一次普通 `DELETE`，**没有墓碑**（曲库不同步，没有另一端需要被通知）；级联删 `track_files`/`track_artists`/`tracks_search`，播放列表条目靠 `ON DELETE SET NULL` 保留并退回 `ref_*`。后果是诚实的：文件还在磁盘，下次扫描会重新登记，所以从曲库删除是视图级动作。**两个踩坑**：Material `Dialog` 的 `implicitHeight` 与换行 `Text` 的宽度互喂成绑定循环（改手写遮罩）；`checkable` 的 `MenuItem` 会在 `onTriggered` 之前翻转 `checked`，列显隐菜单因此点不动已勾选列（改为向表格问真相）。新增验收脚本 `rclick.ps1`/`drag.ps1`/`wheel.ps1`/`crop.ps1`/`findband.ps1`。总览 37/41/31 → 38/41/31（新增 T-H21，共 110 条） |

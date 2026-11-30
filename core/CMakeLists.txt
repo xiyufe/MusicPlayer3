@@ -21,6 +21,9 @@ set(MP3_CORE_SOURCES
     src/sha256.cpp
     src/fingerprint.cpp
     src/library.cpp
+    src/library_folders.cpp
+    src/library_scanner.cpp
+    src/settings.cpp
     src/backend/ffmpeg/ffmpeg_decoder.cpp
     src/backend/taglib/taglib_metadata.cpp
     src/player.cpp
@@ -183,7 +186,11 @@ if(MP3_FFMPEG_ROOT)
     endif()
 
     add_library(mp3_ffmpeg INTERFACE)
-    target_include_directories(mp3_ffmpeg INTERFACE "${MP3_FFMPEG_INCLUDE_DIR}")
+    # SYSTEM: the vendored headers use old-style casts and MKTAG-style macros
+    # that trip -Wold-style-cast.  They are third-party and not ours to fix, so
+    # they must not pollute the warning output we keep clean.  pkg-config's
+    # IMPORTED_TARGET marks its includes SYSTEM for the same reason.
+    target_include_directories(mp3_ffmpeg SYSTEM INTERFACE "${MP3_FFMPEG_INCLUDE_DIR}")
     target_link_libraries(mp3_ffmpeg INTERFACE
         "${MP3_AVFORMAT_LIB}" "${MP3_AVCODEC_LIB}"
         "${MP3_AVUTIL_LIB}" "${MP3_SWRESAMPLE_LIB}")

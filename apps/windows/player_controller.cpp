@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -409,6 +410,22 @@ bool PlayerController::appendUrls(const QVariantList& urls)
     return added > 0;
 }
 
+int PlayerController::appendPaths(const QStringList& paths)
+{
+    int added = 0;
+    for (const QString& path : paths) {
+        if (path.isEmpty()) continue;
+        // Same expansion as appendUrls: a directory becomes its playable files.
+        const QStringList expanded = expand_urls(QUrl::fromLocalFile(path));
+        for (const QString& file : expanded) {
+            queue_.append(make_queue_entry(queue_store_ptr(), file, QueueOrigin::User));
+            ++added;
+        }
+    }
+    if (added > 0) refreshQueue();
+    return added;
+}
+
 bool PlayerController::playQueueRow(int row)
 {
     if (row < 0 || row >= queueSize()) return false;
@@ -426,6 +443,46 @@ void PlayerController::removeQueueEntry(int row)
         // Nothing is current any more, so nothing keeps playing: carrying on from
         // a row the user just deleted would be inventing an answer.  Closing the
         // player also makes the play button fall back to "start the queue over".
+        player_.close();
+        last_position_ = -1.0;
+        last_duration_ = -1.0;
+        last_playing_ = false;
+        awaiting_advance_ = false;
+        emit stateChanged();
+        emit positionChanged();
+    }
+    refreshQueue();
+}
+
+void PlayerController::removeQueueEntries(const QVariantList& rows)
+{
+    if (rows.isEmpty()) return;
+
+    const int current = queueIndex();
+
+    // Sorted descending and de-duplicated.  Ascending order would shift every
+    // row above the removal, so row 5 would land on whatever used to be row 6
+    // and the second removal would hit the wrong entry.
+    std::vector<int> sorted;
+    sorted.reserve(static_cast<std::size_t>(rows.size()));
+    for (const QVariant& value : rows) {
+        const int row = value.toInt();
+        if (row >= 0 && row < queueSize()) sorted.push_back(row);
+    }
+    if (sorted.empty()) return;
+    std::sort(sorted.begin(), sorted.end(), std::greater<int>());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+    bool removed_current = false;
+    for (const int row : sorted) {
+        if (row == current) removed_current = true;
+        queue_.remove_at(static_cast<std::size_t>(row));
+    }
+
+    if (removed_current) {
+        // Same reasoning as the single-row case: the entry that was playing is
+        // gone, and continuing from a row that no longer exists would be
+        // inventing an answer.
         player_.close();
         last_position_ = -1.0;
         last_duration_ = -1.0;

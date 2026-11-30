@@ -23,7 +23,13 @@ Rectangle {
     required property color accentColor
     signal closeRequested()
 
-    color: Material.color(Material.Grey, Material.Shade900)
+    // Multi-selection is a mode, not a permanent state: outside it a click plays
+    // a row, which is the whole point of a queue.  Ctrl and Shift still work
+    // without the mode for the impatient, but the mode is what makes the
+    // checkboxes appear so the selection is visible rather than implied.
+    property bool selectionMode: false
+
+    color: Theme.colorBgBase
 
     ColumnLayout {
         anchors.fill: parent
@@ -36,18 +42,33 @@ Rectangle {
 
             Label {
                 Layout.fillWidth: true
-                text: "播放队列"
-                color: Material.color(Material.Grey, Material.Shade200)
-                font.pixelSize: 15
+                text: panel.selectionMode
+                      ? "已选 " + queueList.selectedRows.length + " 首"
+                      : "播放队列"
+                color: Theme.colorTextHeading
+                font.pixelSize: Theme.fontSubtitle
                 font.weight: Font.DemiBold
             }
 
             ToolButton {
+                visible: panel.selectionMode
+                text: "完成"
+                font.pixelSize: Theme.fontBodySmall
+                Material.foreground: panel.accentColor
+                ToolTip.visible: hovered
+                ToolTip.text: "退出多选"
+                onClicked: {
+                    panel.selectionMode = false
+                    queueList.clearSelection()
+                }
+            }
+
+            ToolButton {
                 text: "清空"
-                font.pixelSize: 12
+                font.pixelSize: Theme.fontBodySmall
                 enabled: player.queueSize > 0
                 Material.foreground: enabled ? panel.accentColor
-                                             : Material.color(Material.Grey, Material.Shade600)
+                                             : Theme.colorTextDisabled
                 ToolTip.visible: hovered
                 ToolTip.text: "清空播放队列"
                 onClicked: player.clearQueue()
@@ -55,8 +76,8 @@ Rectangle {
 
             ToolButton {
                 text: "\u00D7"
-                font.pixelSize: 18
-                Material.foreground: Material.color(Material.Grey, Material.Shade400)
+                font.pixelSize: Theme.fontTitleLarge
+                Material.foreground: Theme.colorTextTertiary
                 ToolTip.visible: hovered
                 ToolTip.text: "收起播放队列"
                 onClicked: panel.closeRequested()
@@ -66,7 +87,7 @@ Rectangle {
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: 1
-            color: Material.color(Material.Grey, Material.Shade800)
+            color: Theme.colorBgElevated
         }
 
         ListView {
@@ -164,18 +185,33 @@ Rectangle {
 
                 Rectangle {
                     anchors.fill: parent
-                    radius: 8
+                    radius: Theme.radiusBase
                     color: queueList.isSelected(entry.index)
-                           ? Qt.rgba(panel.accentColor.r, panel.accentColor.g,
-                                     panel.accentColor.b, 0.22)
+                           ? Theme.colorRowSelected
                            : (entryMouse.containsMouse
-                              ? Material.color(Material.Grey, Material.Shade800)
+                              ? Theme.colorBgElevated
                               : "transparent")
+                }
+
+                // The checkbox appears only in selection mode.  Keeping the slot
+                // out of the way otherwise means the title keeps its full width
+                // when the queue is just a queue.
+                CheckBox {
+                    id: entryCheck
+                    visible: panel.selectionMode
+                    anchors.left: parent.left
+                    anchors.leftMargin: 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: visible ? 28 : 0
+                    height: 28
+                    padding: 0
+                    checked: queueList.isSelected(entry.index)
+                    onClicked: queueList.toggleSelected(entry.index)
                 }
 
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: 10
+                    anchors.leftMargin: panel.selectionMode ? 32 : 10
                     anchors.rightMargin: 8
                     spacing: 0
 
@@ -187,10 +223,10 @@ Rectangle {
                         // Dimmed, not hidden: the entry is still what the user
                         // asked for, the file is simply not where it was.
                         color: entry.missing
-                               ? Material.color(Material.Grey, Material.Shade600)
+                               ? Theme.colorTextDisabled
                                : (entry.oneShot ? panel.accentColor
-                                                : Material.color(Material.Grey, Material.Shade100))
-                        font.pixelSize: 13
+                                                : Theme.colorTextPrimary)
+                        font.pixelSize: Theme.fontBody
                         elide: Text.ElideRight
                     }
 
@@ -198,9 +234,9 @@ Rectangle {
                         Layout.fillWidth: true
                         visible: entry.subtitle.length > 0
                         text: entry.subtitle
-                        color: entry.missing ? "#F2B8B5"
-                                             : Material.color(Material.Grey, Material.Shade500)
-                        font.pixelSize: 11
+                        color: entry.missing ? Theme.colorErrorText
+                                             : Theme.colorTextQuaternary
+                        font.pixelSize: Theme.fontSmall
                         elide: Text.ElideRight
                     }
 
@@ -212,8 +248,8 @@ Rectangle {
                     anchors.rightMargin: 10
                     anchors.verticalCenter: parent.verticalCenter
                     text: entry.durationText
-                    color: Material.color(Material.Grey, Material.Shade600)
-                    font.pixelSize: 11
+                    color: Theme.colorTextDisabled
+                    font.pixelSize: Theme.fontSmall
                 }
 
                 MouseArea {
@@ -244,6 +280,14 @@ Rectangle {
                                                   entry.index)
                             return
                         }
+                        // In selection mode a click selects instead of playing;
+                        // otherwise picking three rows would start three tracks
+                        // on the way to picking the third.
+                        if (panel.selectionMode) {
+                            queueList.toggleSelected(entry.index)
+                            queueList.lastClickedRow = entry.index
+                            return
+                        }
                         queueList.selectOnly(entry.index)
                         queueList.lastClickedRow = entry.index
                         // A missing file cannot be played, and pretending to
@@ -253,27 +297,20 @@ Rectangle {
                             player.playQueueRow(entry.index)
                     }
 
+                    // Right-clicking a queue row is about maintaining the queue,
+                    // so "play" is not here: a plain click already plays.  The
+                    // playlist entry is the child Menu below and nothing else --
+                    // an outer MenuItem with the same title used to sit above it,
+                    // which rendered as the same line twice.
                     Menu {
                         id: queueMenu
-                        MenuItem {
-                            text: "播放"
-                            enabled: !entry.missing
-                            onTriggered: player.playQueueRow(entry.index)
-                        }
-                        MenuItem {
-                            text: queueList.selectedRows.length > 1
-                                  ? "添加到播放列表（%1 首）".arg(queueList.selectedRows.length)
-                                  : "添加到播放列表"
-                            enabled: playlists.currentIndex >= 0
-                            onTriggered: addToPlaylistMenu.popup()
-                        }
-                        MenuItem {
-                            text: "从队列移除"
-                            onTriggered: player.removeQueueEntry(entry.index)
-                        }
 
                         Menu {
                             id: addToPlaylistMenu
+                            title: queueList.rowsFor(entry.index).length > 1
+                                   ? "添加到播放列表（%1 首）".arg(queueList.rowsFor(entry.index).length)
+                                   : "添加到播放列表"
+                            enabled: playlists.currentIndex >= 0
 
                             // One item per playlist, rebuilt on open so a list
                             // created a moment ago is already there.
@@ -308,6 +345,29 @@ Rectangle {
                                 }
                             }
                         }
+
+                        MenuItem {
+                            text: panel.selectionMode ? "退出多选" : "多选"
+                            checkable: true
+                            checked: panel.selectionMode
+                            onTriggered: {
+                                panel.selectionMode = !panel.selectionMode
+                                if (!panel.selectionMode)
+                                    queueList.clearSelection()
+                                else if (!queueList.isSelected(entry.index))
+                                    queueList.selectOnly(entry.index)
+                            }
+                        }
+
+                        MenuSeparator {}
+
+                        MenuItem {
+                            text: queueList.rowsFor(entry.index).length > 1
+                                  ? "从队列移除（%1 首）".arg(queueList.rowsFor(entry.index).length)
+                                  : "从队列移除"
+                            onTriggered: player.removeQueueEntries(
+                                             queueList.rowsFor(entry.index))
+                        }
                     }
                 }
             }
@@ -321,8 +381,8 @@ Rectangle {
             verticalAlignment: Text.AlignVCenter
             wrapMode: Text.WordWrap
             text: "队列是空的。在左侧播放列表里双击一首歌开始播放，整张列表就会成为队列。"
-            color: Material.color(Material.Grey, Material.Shade500)
-            font.pixelSize: 11
+            color: Theme.colorTextQuaternary
+            font.pixelSize: Theme.fontSmall
         }
     }
 }

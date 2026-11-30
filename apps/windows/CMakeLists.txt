@@ -20,6 +20,8 @@ set(CMAKE_AUTOMOC ON)
 
 qt_add_executable(mp3_windows_app
     main.cpp
+    single_instance.cpp
+    single_instance.h
     app_storage.cpp
     app_storage.h
     player_controller.cpp
@@ -30,23 +32,42 @@ qt_add_executable(mp3_windows_app
     cover_provider.h
     playlist_controller.cpp
     playlist_controller.h
+    library_controller.cpp
+    library_controller.h
 )
+
+# Theme.qml is the design-token layer and is declared `pragma Singleton`, so it
+# has to be registered as a singleton rather than as a plain type -- otherwise
+# the module exports both a singleton and a creatable type of the same name and
+# the QML engine refuses to resolve it.  This property has to be set BEFORE
+# qt_add_qml_module runs: the module reads it while generating the qmldir, and
+# setting it afterwards produces a plain `Theme 1.0` line instead of
+# `singleton Theme 1.0` with no warning.
+set_source_files_properties(qml/Theme.qml
+    PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 
 qt_add_qml_module(mp3_windows_app
     URI MusicPlayer3
     VERSION 1.0
     QML_FILES
+        qml/LibraryNav.qml
+        qml/GroupTree.qml
         qml/Main.qml
         qml/NowPlayingBar.qml
+        qml/TrackTable.qml
         qml/PlaylistPanel.qml
         qml/QueuePanel.qml
         qml/SeekSlider.qml
+        qml/SettingsPage.qml
+        qml/SettingsRow.qml
+        qml/Theme.qml
 )
 
 target_link_libraries(mp3_windows_app PRIVATE
     MusicPlayer3::core
     Qt6::Quick
     Qt6::QuickControls2
+    Qt6::QuickDialogs2
     Qt6::Gui
 )
 

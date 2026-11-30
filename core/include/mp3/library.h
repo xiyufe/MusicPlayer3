@@ -66,6 +66,9 @@ struct TrackInfo {
 
     /// One present file, for playing.  Empty when `has_local_file` is false.
     std::string path;
+
+    /// Star rating 0-5; 0 means unrated (docs/DATA_MODEL.md 2.14).
+    int rating = 0;
 };
 
 /// What register_file() did.
@@ -73,6 +76,79 @@ struct RegisterResult {
     std::int64_t track_id = 0;
     bool new_track = false;  ///< a new `tracks` row was created
     bool new_file = false;   ///< the path was not in `track_files` before
+};
+
+/// One row of a browse list: an artist, an album, a genre or a year, with the
+/// number of tracks under it.
+///
+/// `id` is the `artists.id` / `albums.id` for those two kinds and 0 for genre
+/// and year, whose identity is their own text.  `detail` carries the second
+/// line the UI shows: the album's artist for an album row, empty otherwise.
+struct LibraryGroup {
+    std::int64_t id = 0;
+    std::string name;
+    std::string detail;
+    int track_count = 0;
+};
+
+/// Which browse list to build.  These are the left rail's entries in
+/// docs/UI.md, in the order they appear there.
+enum class GroupKind : std::int32_t {
+    Artist = 0,
+    Album = 1,
+    ArtistAlbum = 2,
+    Genre = 3,
+    Year = 4,
+};
+
+/// How a track list is ordered.  docs/UI.md fixes the set; the *order* is
+/// pinyin for the text columns, which is why `tracks.pinyin_key` exists.
+enum class TrackSort : std::int32_t {
+    Title = 0,
+    Artist = 1,
+    Album = 2,
+    Year = 3,
+    AddedAt = 4,
+    ModifiedAt = 5,
+    Rating = 6,
+};
+
+/// Which subset of `tracks` a query returns.  Exactly one field of the query
+/// is read, selected by this value, so a caller cannot accidentally combine
+/// two filters and get an empty list from a mis-set field.
+enum class TrackFilter : std::int32_t {
+    All = 0,
+    Artist = 1,
+    Album = 2,
+    Genre = 3,
+    Year = 4,
+    Folder = 5,
+    Search = 6,
+};
+
+/// A paged track query.  `offset`/`limit` are the cursor pagination from
+/// docs/DATA_MODEL.md section 6.7: the UI asks for 200 rows at a time rather
+/// than materialising 100k rows, and every sort appends `t.id` so pages can
+/// neither repeat nor skip a row.
+struct TrackQuery {
+    TrackFilter filter = TrackFilter::All;
+
+    std::int64_t artist_id = 0;  ///< TrackFilter::Artist
+    std::int64_t album_id = 0;   ///< TrackFilter::Album
+    std::string genre;           ///< TrackFilter::Genre
+    int year = 0;                ///< TrackFilter::Year
+    std::string folder;          ///< TrackFilter::Folder, matches this prefix
+    std::string search;          ///< TrackFilter::Search, on title/artist/album
+
+    TrackSort sort = TrackSort::Title;
+    bool ascending = true;
+    int offset = 0;
+    int limit = 200;
+
+    /// Skip rows whose file is gone.  The library keeps them (a playlist from
+    /// another device may still point at them) but a browse list that shows a
+    /// track it cannot play is noise, so the UI asks for the playable ones.
+    bool only_present = true;
 };
 
 class MP3_API LibraryStore {
@@ -104,7 +180,27 @@ public:
     /// first: `music/a.mp3` and `D:\Music\a.mp3` are the same file but two
     /// different strings, and taking them both at face value puts one song in
     /// the list twice.
+    ///
     Status register_file(const std::string& path, RegisterResult& out);
+
+    /// Delete tracks from the library, leaving the audio files alone.
+    ///
+    /// A plain `DELETE` on `tracks`, with no tombstone: the library does not
+    /// sync, so there is nobody to tell (docs/DATA_MODEL.md 2.4).  The cascade
+    /// removes `track_files`, `track_artists` and `tracks_search`; playlist
+    /// entries keep their row and fall back to `ref_*` because their `track_id`
+    /// is `ON DELETE SET NULL` (docs/DATA_MODEL.md 2.7).
+    ///
+    /// Because nothing is recorded, a file that is still on disk will be
+    /// registered again by the next scan.  Deleting from the library is
+    /// therefore a view-level action unless the caller also removes the file.
+    ///
+    /// Ids that no longer exist are skipped, not an error: a table row and the
+    /// library can disagree for a frame, and failing the whole batch over one
+    /// stale id would leave the user with a half-applied delete.
+    ///
+    /// Returns the number of tracks actually removed in `removed`.
+    Status delete_tracks(const std::vector<std::int64_t>& track_ids, int& removed);
 
     /// Fast path of register_file(): look a path up without touching the file.
     /// Returns NotFound when the path is not registered.
@@ -124,6 +220,29 @@ public:
 
     /// Number of track rows.  Cheap: one `SELECT COUNT(*)` over an index.
     Status track_count(int& out) const;
+
+    /// Build one left-rail browse list (artists, albums, genres, years).
+    ///
+    /// Every row carries its track count, so the UI can show "艺术家 (12)"
+    /// without a second query, and the list is ordered by pinyin key where one
+    /// exists -- `COALESCE(pinyin_key, name_norm)` is the documented order in
+    /// docs/DATA_MODEL.md section 3.2.
+    Status load_groups(GroupKind kind, std::vector<LibraryGroup>& out) const;
+
+    /// One page of tracks for the right-hand table.
+    ///
+    /// Returns the page in `out` and the number of rows the *whole* filter
+    /// matches in `total` (so the UI can say "1-200 of 1482").  A page is cut
+    /// with LIMIT/OFFSET and every sort appends `t.id`, which is what keeps
+    /// pages from repeating or skipping a row (docs/DATA_MODEL.md 6.7).
+    Status query_tracks(const TrackQuery& query, std::vector<TrackInfo>& out,
+                        int& total) const;
+
+    /// Set (or clear, with 0) one track's star rating.
+    ///
+    /// Stored against the fingerprint, not the track id, so a re-registered
+    /// file keeps its rating (docs/DATA_MODEL.md 2.14).
+    Status set_track_rating(std::int64_t track_id, int rating);
 
 private:
     struct Impl;

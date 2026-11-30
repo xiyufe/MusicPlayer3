@@ -30,6 +30,37 @@ endif()
 option(MP3_BUILD_TESTS "Build the core unit tests" ON)
 option(MP3_ENABLE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(MP3_BUILD_WINDOWS_APP "Build the Qt Quick desktop front end" ON)
+option(MP3_USE_SYSTEM_FFMPEG
+    "Ignore the vendored audio-only FFmpeg and use whatever pkg-config finds" OFF)
+
+# ---------------------------------------------------------------------------
+# Which FFmpeg
+#
+# The vendored audio-only build is the default: same four DLLs every time, 2.07
+# MB instead of 25 MB, and nothing depends on what happens to be installed on
+# the machine.  pkg-config is kept as the fallback for the case the vendored one
+# misbehaves -- MP3_USE_SYSTEM_FFMPEG=ON, or a build tree where
+# third_party/ffmpeg-audio/ is missing.
+#
+# Decided here rather than in core/CMakeLists.txt because the root also needs
+# the value, to copy the runtime DLLs next to the executables.
+# ---------------------------------------------------------------------------
+
+set(MP3_FFMPEG_VENDORED "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-audio/win64")
+
+if(MP3_USE_SYSTEM_FFMPEG)
+    # Explicit opt-out: forget whatever the cache remembers from an earlier
+    # configure, otherwise the vendored prefix would keep winning.
+    set(MP3_FFMPEG_ROOT "" CACHE PATH
+        "Prefix of an FFmpeg install to use instead of pkg-config (audio-only build)"
+        FORCE)
+elseif(NOT DEFINED MP3_FFMPEG_ROOT OR MP3_FFMPEG_ROOT STREQUAL "")
+    if(EXISTS "${MP3_FFMPEG_VENDORED}/lib")
+        set(MP3_FFMPEG_ROOT "${MP3_FFMPEG_VENDORED}" CACHE PATH
+            "Prefix of an FFmpeg install to use instead of pkg-config (audio-only build)"
+            FORCE)
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # Compiler warnings
@@ -61,7 +92,8 @@ add_subdirectory(core)
 # The desktop front end is optional: the core and its tests must be buildable on
 # a machine without Qt, which is also how the Android front end will consume it.
 if(MP3_BUILD_WINDOWS_APP)
-    find_package(Qt6 6.5 COMPONENTS Quick QuickControls2 QUIET)
+    # QuickDialogs2 is what provides FolderDialog in the settings page.
+    find_package(Qt6 6.5 COMPONENTS Quick QuickControls2 QuickDialogs2 QUIET)
     if(Qt6_FOUND)
         add_subdirectory(apps/windows)
     else()

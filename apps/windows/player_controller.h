@@ -130,12 +130,21 @@ public:
     /// Append `urls` to the end of the queue.  A directory expands to its
     /// playable files the same way adding to a playlist does.
     Q_INVOKABLE bool appendUrls(const QVariantList& urls);
+    /// Append absolute local paths to the end of the queue.  The library's
+    /// context menu has files, not URLs, and converting them to file:// URLs in
+    /// QML only to convert them back is a round trip that can lose characters.
+    Q_INVOKABLE int appendPaths(const QStringList& paths);
     /// Play queue row `row` (the sidebar list) and make it current.
     Q_INVOKABLE bool playQueueRow(int row);
     /// Drop row `row` from the queue.  Removing the playing entry stops playback
     /// and leaves nothing current, because carrying on from a row that no longer
     /// exists would be inventing an answer.
     Q_INVOKABLE void removeQueueEntry(int row);
+    /// Drop several queue rows at once.  Descending order matters: removing row
+    /// 3 first would move everything above it and the rest of the list would
+    /// point at the wrong entries.  One refresh at the end rather than one per
+    /// row, because the model rebuild is the expensive part.
+    Q_INVOKABLE void removeQueueEntries(const QVariantList& rows);
     Q_INVOKABLE void clearQueue();
 
     /// Entries of the queue at `rows` (sidebar row numbers), each as a map with

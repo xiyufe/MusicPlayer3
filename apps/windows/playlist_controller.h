@@ -139,6 +139,10 @@ public:
     Q_INVOKABLE int addQueueRows(const QString& uid, const QVariantList& rows);
     /// Copy the current playlist's rows in `rows` into playlist `uid`.
     Q_INVOKABLE int addItemRows(const QString& uid, const QVariantList& rows);
+    /// Append the files at `paths` to playlist `uid`.  Used by the library's
+    /// context menu, where the rows on screen are library tracks rather than
+    /// queue or playlist entries and only their paths are portable.
+    Q_INVOKABLE int addPaths(const QString& uid, const QStringList& paths);
     Q_INVOKABLE bool removeItem(int row);
     /// Drag-and-drop reorder: move the entry at `from` so it lands at `to`.
     Q_INVOKABLE bool moveItem(int from, int to);

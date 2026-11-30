@@ -150,3 +150,17 @@ add_test(NAME core.library COMMAND mp3_library_test)
 set_tests_properties(core.library PROPERTIES TIMEOUT 120)
 set_tests_properties(core.library PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Folder selection, settings and the directory scanner.  Also a real database
+# and a real directory tree: every interesting failure here is a disagreement
+# between the database and the filesystem, which a stub cannot reproduce.
+# The cases are chosen for what a happy path would hide -- a second scan that
+# changes nothing, a rename that keeps its track id, an unchecked subtree that
+# is not walked, and a deleted file that keeps its row.
+add_executable(mp3_library_scanner_test library_scanner_test.cpp)
+target_link_libraries(mp3_library_scanner_test PRIVATE mp3_core)
+target_compile_options(mp3_library_scanner_test PRIVATE ${MP3_WARNING_FLAGS})
+add_test(NAME core.library_scanner COMMAND mp3_library_scanner_test)
+set_tests_properties(core.library_scanner PROPERTIES TIMEOUT 120)
+set_tests_properties(core.library_scanner PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")

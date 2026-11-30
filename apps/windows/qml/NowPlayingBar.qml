@@ -20,7 +20,7 @@ import QtQuick.Layouts
 
 Rectangle {
     id: bar
-    color: Material.color(Material.Grey, Material.Shade900)
+    color: Theme.colorBgBase
 
     // Mirrors the accent colour the app picks in Main.qml.
     property color accentColor: Material.accent
@@ -40,9 +40,9 @@ Rectangle {
     // repertoire, so the font family must be stated explicitly: letting Qt fall
     // back costs ~48 MB of resident memory for one glyph (measured).
     component TransportIcon: Text {
-        font.family: "Segoe UI Symbol"
-        font.pixelSize: 20
-        color: Material.color(Material.Grey, Material.Shade100)
+        font.family: Theme.fontFamilySymbol
+        font.pixelSize: Theme.fontDisplay
+        color: Theme.colorTextPrimary
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
     }
@@ -55,6 +55,67 @@ Rectangle {
         // at 14 px of air, and the alternative (a title squeezed to nothing) is
         // exactly the failure this bar is supposed to avoid.
         spacing: bar.width >= 900 ? 14 : (bar.width >= 760 ? 10 : 6)
+
+        // ---- cover thumbnail ---------------------------------------------
+        // The main window no longer has a large artwork area (the library table
+        // took that space), so this 44 px square is the only place the cover is
+        // shown at all.  Without it the provider still decoded every track and
+        // nothing displayed the result.
+        //
+        // Deliberately square, not rounded: clipping an Image to a radius needs
+        // QtQuick.Effects' OpacityMask, and pulling in a shader effect for four
+        // corner pixels is a bad trade.  The 1 px border keeps it from bleeding
+        // into the bar on both light and dark covers.
+        Item {
+            Layout.alignment: Qt.AlignVCenter
+            implicitWidth: 44
+            implicitHeight: 44
+
+            Rectangle {
+                anchors.fill: parent
+                color: Theme.colorBgElevated
+
+                Text {
+                    anchors.centerIn: parent
+                    visible: !(player && player.hasCover)
+                    text: "\u266B"
+                    // Same reason as the transport glyphs below: U+266B is not in
+                    // the basic Latin font, and letting Qt walk the fallback chain
+                    // for it costs ~48 MB resident (measured).
+                    font.family: Theme.fontFamilySymbol
+                    font.pixelSize: Theme.fontTitle
+                    color: Theme.colorTextTertiary
+                }
+            }
+
+            Image {
+                anchors.fill: parent
+                // Empty source when there is no artwork: requesting a missing
+                // image makes Qt log a provider failure on every binding
+                // re-evaluation, and "no cover" is normal, not a fault.
+                // coverRevision is bumped on every track change so two
+                // consecutive songs with same-size covers do not make QML reuse
+                // the previous track's pixmap.
+                source: (player && player.hasCover)
+                        ? "image://cover/current?" + player.coverRevision
+                        : ""
+                // Crop rather than letterbox: covers are square in practice and a
+                // filled square reads better than a floating letterboxed image.
+                fillMode: Image.PreserveAspectCrop
+                visible: status === Image.Ready
+                // The provider decodes from an in-memory buffer already capped at
+                // 512 px, so there is no I/O to hide.
+                asynchronous: false
+                cache: false
+            }
+
+            Rectangle {
+                anchors.fill: parent
+                color: "transparent"
+                border.color: Theme.colorBorder
+                border.width: 1
+            }
+        }
 
         // ---- transport ---------------------------------------------------
         ToolButton {
@@ -79,7 +140,7 @@ Rectangle {
             implicitHeight: 56
             enabled: player ? player.open : false
             Material.background: bar.accentColor
-            Material.foreground: "#FFFFFF"
+            Material.foreground: Theme.colorOnAccent
             onClicked: if (player) player.togglePlayPause()
 
             Text {
@@ -87,9 +148,9 @@ Rectangle {
                 text: (player && player.playing) ? "\u23F8" : "\u25B6"
                 // 同理：这两个码位基本拉丁字体都没有，必须显式指定字体族，
                 // 否则触发字体回退链，实测多占 48 MB。
-                font.family: "Segoe UI Symbol"
-                color: "#FFFFFF"
-                font.pixelSize: 22
+                font.family: Theme.fontFamilySymbol
+                color: Theme.colorOnAccent
+                font.pixelSize: Theme.fontDisplayLarge
             }
         }
 
@@ -124,10 +185,10 @@ Rectangle {
             TransportIcon {
                 anchors.centerIn: parent
                 text: "\u21C4"
-                font.pixelSize: 17
+                font.pixelSize: Theme.fontTitle
                 color: shuffleButton.active
                        ? bar.accentColor
-                       : Material.color(Material.Grey, Material.Shade500)
+                       : Theme.colorTextQuaternary
             }
         }
 
@@ -149,10 +210,10 @@ Rectangle {
             TransportIcon {
                 anchors.centerIn: parent
                 text: "\u21BB"
-                font.pixelSize: 17
+                font.pixelSize: Theme.fontTitle
                 color: repeatButton.active
                        ? bar.accentColor
-                       : Material.color(Material.Grey, Material.Shade500)
+                       : Theme.colorTextQuaternary
             }
 
             // A tiny "1" is how every player distinguishes repeat-one from
@@ -167,7 +228,7 @@ Rectangle {
                 anchors.bottomMargin: 3
                 visible: repeatButton.mode === 2
                 text: "1"
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontCaption
                 font.bold: true
                 color: bar.accentColor
             }
@@ -187,8 +248,8 @@ Rectangle {
             Text {
                 Layout.fillWidth: true
                 text: (player && player.title.length > 0) ? player.title : "未打开文件"
-                color: Material.color(Material.Grey, Material.Shade100)
-                font.pixelSize: 15
+                color: Theme.colorTextPrimary
+                font.pixelSize: Theme.fontSubtitle
                 font.weight: Font.DemiBold
                 elide: Text.ElideMiddle
             }
@@ -203,8 +264,8 @@ Rectangle {
                 text: (player && player.formatText.length > 0)
                       ? player.formatText
                       : (player && player.path.length > 0 ? player.path : "队列中暂无歌曲")
-                color: Material.color(Material.Grey, Material.Shade400)
-                font.pixelSize: 11
+                color: Theme.colorTextTertiary
+                font.pixelSize: Theme.fontSmall
                 elide: Text.ElideMiddle
             }
         }
@@ -215,9 +276,9 @@ Rectangle {
             Layout.preferredWidth: 46
             horizontalAlignment: Text.AlignRight
             text: bar.formatTime(player ? player.position : 0)
-            color: Material.color(Material.Grey, Material.Shade300)
-            font.pixelSize: 12
-            font.family: "Consolas"
+            color: Theme.colorTextSecondary
+            font.pixelSize: Theme.fontBodySmall
+            font.family: Theme.fontFamilyMono
         }
 
         SeekSlider {
@@ -233,9 +294,9 @@ Rectangle {
             Layout.alignment: Qt.AlignVCenter
             Layout.preferredWidth: 46
             text: bar.formatTime(player ? player.duration : 0)
-            color: Material.color(Material.Grey, Material.Shade300)
-            font.pixelSize: 12
-            font.family: "Consolas"
+            color: Theme.colorTextSecondary
+            font.pixelSize: Theme.fontBodySmall
+            font.family: Theme.fontFamilyMono
         }
 
         // ---- queue position ----------------------------------------------
@@ -249,9 +310,9 @@ Rectangle {
             text: (player && player.queueIndex >= 0)
                   ? (player.queueIndex + 1) + " / " + player.queueSize
                   : ""
-            color: Material.color(Material.Grey, Material.Shade500)
-            font.pixelSize: 11
-            font.family: "Consolas"
+            color: Theme.colorTextQuaternary
+            font.pixelSize: Theme.fontSmall
+            font.family: Theme.fontFamilyMono
         }
 
         // ---- volume ------------------------------------------------------
@@ -269,8 +330,8 @@ Rectangle {
             // are already in the loaded UI font.
             Text {
                 text: "音量"
-                font.pixelSize: 11
-                color: Material.color(Material.Grey, Material.Shade500)
+                font.pixelSize: Theme.fontSmall
+                color: Theme.colorTextQuaternary
             }
 
             Slider {

@@ -75,7 +75,19 @@ tmp/
 queue_test_data/
 playlist_test_data/
 library_test_data/
+scanner_test_data/
 pv_data/
+
+# ---- Local agent scratch ----
+# The .dsh directory holds this machine's agent-side helper scripts and cached
+# skill copies.  Nothing in it is part of the application.
+.dsh/
+
+# ---- Third-party reference screenshots ----
+# Collected while evaluating whether to adopt a component library.  They are
+# someone else's UI screenshots, quoted here for comparison only; the conclusion
+# they informed is recorded in docs/DEPENDENCIES.md 3.4.
+参考图/
 
 # ---- Local sample music ----
 # The metadata and decoder tests read real files from here when they exist and

@@ -96,6 +96,207 @@ std::string stem_of(const std::string& name)
     return name.substr(0, dot);
 }
 
+/// True when `table` already has a column named `column`.
+///
+/// `CREATE TABLE IF NOT EXISTS` does nothing to a table that already exists,
+/// so a column added to the schema after a database was created has to be
+/// added by hand (see migrate_schema()).
+bool table_has_column(sqlite3* db, const char* table, const char* column)
+{
+    const std::string sql = std::string("PRAGMA table_info(") + table + ")";
+    detail::Stmt st(db, sql.c_str());
+    if (!st.ok()) return false;
+    while (st.step() == SQLITE_ROW) {
+        if (st.text(1) == column) return true;
+    }
+    return false;
+}
+
+/// Escape the two LIKE metacharacters so a song called "50% off" is searched
+/// for literally.  The escape character is '\', matching the ESCAPE clause the
+/// search query spells out.
+std::string escape_like(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (const char c : text) {
+        if (c == '%' || c == '_' || c == '\\') out.push_back('\\');
+        out.push_back(c);
+    }
+    return out;
+}
+
+/// Build the WHERE fragment for one TrackQuery and append its bindings.
+///
+/// The bindings are appended in the order their placeholders appear, so the
+/// caller can bind them back by walking the vector from 1 upwards; that is why
+/// this returns values instead of touching a statement itself.
+enum class BindKind { Text, Int };
+
+struct Bind {
+    BindKind kind = BindKind::Int;
+    std::string text;
+    std::int64_t number = 0;
+};
+
+void append_filter(const TrackQuery& query, std::string& sql, std::vector<Bind>& binds)
+{
+    auto bind_text = [&](const std::string& value) {
+        sql += "?" + std::to_string(binds.size() + 1);
+        Bind bind;
+        bind.kind = BindKind::Text;
+        bind.text = value;
+        binds.push_back(std::move(bind));
+    };
+    auto bind_int = [&](std::int64_t value) {
+        sql += "?" + std::to_string(binds.size() + 1);
+        Bind bind;
+        bind.kind = BindKind::Int;
+        bind.number = value;
+        binds.push_back(bind);
+    };
+
+    if (query.only_present) sql += " AND t.has_local_file = 1";
+
+    switch (query.filter) {
+        case TrackFilter::All:
+            break;
+        case TrackFilter::Artist:
+            sql += " AND t.primary_artist_id = ";
+            bind_int(query.artist_id);
+            break;
+        case TrackFilter::Album:
+            sql += " AND t.album_id = ";
+            bind_int(query.album_id);
+            break;
+        case TrackFilter::Genre:
+            sql += " AND COALESCE(t.genre, '') = ";
+            bind_text(query.genre);
+            break;
+        case TrackFilter::Year:
+            sql += " AND COALESCE(t.year, 0) = ";
+            bind_int(query.year);
+            break;
+        case TrackFilter::Folder:
+            // Prefix match on the containing folder.  `substr(...) = ?` rather
+            // than `LIKE ? || '%'`: a music folder called "100% Hits" must not
+            // need escaping, and this form uses length() so an index on
+            // folder_path can still be considered.
+            sql += " AND EXISTS (SELECT 1 FROM track_files f WHERE f.track_id = t.id"
+                   " AND f.present = 1 AND substr(f.folder_path, 1, length(";
+            bind_text(query.folder);
+            sql += ")) = ";
+            bind_text(query.folder);
+            sql += ")";
+            break;
+        case TrackFilter::Search:
+            // Handled by the additive block after the switch: a search narrows
+            // whatever category is open instead of replacing it.
+            break;
+    }
+
+    // A search narrows what is already selected rather than replacing it, so
+    // typing in the box while an artist is open searches that artist.  Doing it
+    // outside the switch is what lets filter and search combine without a
+    // second enum value for every pairing.
+    if (!query.search.empty()) {
+        const std::string pattern = "%" + escape_like(normalize_name(query.search)) + "%";
+        sql += " AND EXISTS (SELECT 1 FROM tracks_search s WHERE s.track_id = t.id"
+               " AND (s.title_norm LIKE ";
+        bind_text(pattern);
+        sql += " ESCAPE '\\' OR s.artist_norm LIKE ";
+        bind_text(pattern);
+        sql += " ESCAPE '\\' OR s.album_norm LIKE ";
+        bind_text(pattern);
+        sql += " ESCAPE '\\'))";
+    }
+}
+
+/// The ORDER BY expression for one sort column.
+///
+/// Text columns sort by pinyin where the row has a reading and by the
+/// normalised text otherwise, which is the rule in docs/DATA_MODEL.md 3.2 and
+/// the one requirement docs/UI.md states outright.  Every caller appends
+/// `, t.id` afterwards so a page boundary can never fall inside a tie.
+const char* sort_expression(TrackSort sort)
+{
+    switch (sort) {
+        case TrackSort::Title:      return "COALESCE(t.pinyin_key, t.title_norm)";
+        case TrackSort::Artist:     return "COALESCE(ar.pinyin_key, ar.name_norm, '')";
+        case TrackSort::Album:      return "COALESCE(al.pinyin_key, al.title_norm, '')";
+        case TrackSort::Year:       return "COALESCE(t.year, 0)";
+        case TrackSort::AddedAt:    return "t.added_at";
+        case TrackSort::ModifiedAt:
+            // tracks has no mtime of its own: the file's is the only one there
+            // is, and the earliest present file is the stable choice.
+            return "(SELECT MIN(f.file_mtime) FROM track_files f"
+                   " WHERE f.track_id = t.id AND f.present = 1)";
+        case TrackSort::Rating:     return "COALESCE(r.rating, 0)";
+    }
+    return "t.id";
+}
+
+/// Bring a database written by an older build up to the current shape, then
+/// fill any derived column that the older build could not fill.
+///
+/// Only additions are handled here -- a column that has to be renamed or have
+/// its type changed needs the table rebuild play_queue_store.cpp does, and
+/// nothing in the library needs that yet.
+Status migrate_schema(sqlite3* db)
+{
+    if (!table_has_column(db, "tracks", "pinyin_key")) {
+        const Status st = exec_sql(db, "ALTER TABLE tracks ADD COLUMN pinyin_key TEXT");
+        if (!st) return st;
+    }
+
+    // Backfill the pinyin key for titles that predate the column.  Guarded by a
+    // meta row because "no Han characters in the title" is a legitimate reason
+    // to leave the column NULL, so a row count cannot tell whether the work is
+    // still outstanding.
+    {
+        detail::Stmt done(db, "SELECT value FROM meta WHERE key = 'tracks_pinyin'");
+        if (!done.ok()) return detail::db_error(db, "prepare pinyin backfill check");
+        if (done.step() == SQLITE_ROW) return Status::success();
+    }
+
+    struct Pending {
+        std::int64_t id;
+        std::string title;
+    };
+    std::vector<Pending> pending;
+    {
+        detail::Stmt st(db, "SELECT id, title FROM tracks WHERE pinyin_key IS NULL");
+        if (!st.ok()) return detail::db_error(db, "prepare pinyin backfill scan");
+        while (st.step() == SQLITE_ROW) {
+            pending.push_back(Pending{st.int64(0), st.text(1)});
+        }
+    }
+
+    if (!pending.empty()) {
+        Status st = exec_sql(db, "BEGIN IMMEDIATE");
+        if (!st) return st;
+        detail::Stmt upd(db, "UPDATE tracks SET pinyin_key = ?1 WHERE id = ?2");
+        if (!upd.ok()) {
+            exec_sql(db, "ROLLBACK");
+            return detail::db_error(db, "prepare pinyin backfill update");
+        }
+        for (const Pending& row : pending) {
+            if (!has_han_characters(row.title)) continue;
+            upd.reset();
+            upd.bind_text(1, make_pinyin_key(row.title));
+            upd.bind_int64(2, row.id);
+            if (upd.step() != SQLITE_DONE) {
+                exec_sql(db, "ROLLBACK");
+                return detail::db_error(db, "backfill pinyin key");
+            }
+        }
+        st = exec_sql(db, "COMMIT");
+        if (!st) return st;
+    }
+
+    return exec_sql(db, "INSERT OR REPLACE INTO meta(key, value) VALUES('tracks_pinyin', '1')");
+}
+
 /// Find an artist by normalised name, creating the row when absent.
 Status find_or_create_artist(sqlite3* db, const std::string& name, std::int64_t& id)
 {
@@ -227,7 +428,7 @@ namespace {
 
 /// One SELECT, used by both load_track() and load_tracks() so the two can never
 /// disagree about column order or about which file path wins.
-constexpr const char* kTrackSelect = R"SQL(
+constexpr const char* kTrackColumns = R"SQL(
 SELECT t.id,
        t.fingerprint,
        t.title,
@@ -246,10 +447,17 @@ SELECT t.id,
        COALESCE((SELECT f.file_path FROM track_files f
                   WHERE f.track_id = t.id AND f.present = 1
                   ORDER BY f.id LIMIT 1), '')
+)SQL";
+
+/// The FROM half that kTrackColumns expects.  Kept separate so query_tracks()
+/// can slip the rating join in before the WHERE clause.
+constexpr const char* kTrackFrom = R"SQL(
   FROM tracks t
   LEFT JOIN artists ar ON ar.id = t.primary_artist_id
   LEFT JOIN albums  al ON al.id = t.album_id
 )SQL";
+
+const std::string kTrackSelect = std::string(kTrackColumns) + kTrackFrom;
 
 }  // namespace
 
@@ -285,6 +493,14 @@ Status LibraryStore::open(const std::string& db_path)
     if (!schema) {
         close();
         return schema;
+    }
+
+    // Older databases are missing columns and derived values added since they
+    // were created; this walks them forward.  It is a no-op once done.
+    const Status migrated = migrate_schema(db);
+    if (!migrated) {
+        close();
+        return migrated;
     }
     return Status::success();
 }
@@ -409,8 +625,8 @@ Status LibraryStore::register_file(const std::string& path, RegisterResult& out)
         detail::Stmt ins(impl_->db, R"SQL(
 INSERT INTO tracks(fingerprint, work_key, album_id, primary_artist_id, title, title_norm,
                    track_no, disc_no, duration_ms, year, genre, codec, sample_rate, channels,
-                   bitrate, has_local_file, added_at)
-VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16)
+                   bitrate, has_local_file, added_at, pinyin_key)
+VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16, ?17)
 )SQL");
         if (!ins.ok()) return rollback(detail::db_error(impl_->db, "prepare track insert"));
         ins.bind_text(1, fingerprint);
@@ -474,6 +690,11 @@ VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16)
             ins.bind_null(15);
         }
         ins.bind_int64(16, now_ms());
+        if (has_han_characters(title)) {
+            ins.bind_text(17, make_pinyin_key(title));
+        } else {
+            ins.bind_null(17);
+        }
 
         if (ins.step() != SQLITE_DONE) {
             return rollback(detail::db_error(impl_->db, "insert track"));
@@ -673,6 +894,248 @@ Status LibraryStore::track_count(int& out) const
     return Status::success();
 }
 
+Status LibraryStore::load_groups(GroupKind kind, std::vector<LibraryGroup>& out) const
+{
+    out.clear();
+    if (impl_->db == nullptr) {
+        return make_error(ErrorCode::InvalidState, "library is not open");
+    }
+
+    // Each branch returns (id, name, detail, count) in that column order so the
+    // row loop below stays identical.  Counting only tracks that still have a
+    // file keeps a bucket from opening onto an empty list when its songs live
+    // on a drive that is not plugged in.
+    std::string sql;
+    switch (kind) {
+        case GroupKind::Artist:
+            sql = R"SQL(
+SELECT ar.id, ar.name, '', COUNT(t.id)
+  FROM artists ar
+  JOIN tracks t ON t.primary_artist_id = ar.id
+ WHERE t.has_local_file = 1
+ GROUP BY ar.id
+ ORDER BY COALESCE(ar.pinyin_key, ar.name_norm), ar.id
+)SQL";
+            break;
+        case GroupKind::Album:
+            sql = R"SQL(
+SELECT al.id, al.title, COALESCE(ar.name, ''), COUNT(t.id)
+  FROM albums al
+  JOIN tracks t ON t.album_id = al.id
+  LEFT JOIN artists ar ON ar.id = al.album_artist_id
+ WHERE t.has_local_file = 1
+ GROUP BY al.id
+ ORDER BY COALESCE(al.pinyin_key, al.title_norm), al.id
+)SQL";
+            break;
+        case GroupKind::ArtistAlbum:
+            // One row per (album, performing artist) pair, so the list can be
+            // read artist first and album second.
+            sql = R"SQL(
+SELECT al.id, al.title, COALESCE(ar.name, ''), COUNT(t.id)
+  FROM albums al
+  JOIN tracks t ON t.album_id = al.id
+  LEFT JOIN artists ar ON ar.id = t.primary_artist_id
+ WHERE t.has_local_file = 1
+ GROUP BY al.id, t.primary_artist_id
+ ORDER BY COALESCE(ar.pinyin_key, ar.name_norm, ''),
+          COALESCE(al.pinyin_key, al.title_norm), al.id
+)SQL";
+            break;
+        case GroupKind::Genre:
+            sql = R"SQL(
+SELECT 0, COALESCE(t.genre, ''), '', COUNT(t.id)
+  FROM tracks t
+ WHERE t.has_local_file = 1 AND COALESCE(t.genre, '') <> ''
+ GROUP BY COALESCE(t.genre, '')
+ ORDER BY COALESCE(t.genre, '')
+)SQL";
+            break;
+        case GroupKind::Year:
+            sql = R"SQL(
+SELECT 0, CAST(COALESCE(t.year, 0) AS TEXT), '', COUNT(t.id)
+  FROM tracks t
+ WHERE t.has_local_file = 1
+ GROUP BY COALESCE(t.year, 0)
+ ORDER BY COALESCE(t.year, 0) DESC
+)SQL";
+            break;
+    }
+
+    detail::Stmt st(impl_->db, sql.c_str());
+    if (!st.ok()) return detail::db_error(impl_->db, "prepare group list");
+    while (st.step() == SQLITE_ROW) {
+        LibraryGroup group;
+        group.id = st.int64(0);
+        group.name = st.text(1);
+        group.detail = st.text(2);
+        group.track_count = static_cast<int>(st.int64(3));
+        out.push_back(std::move(group));
+    }
+    return Status::success();
+}
+
+Status LibraryStore::query_tracks(const TrackQuery& query, std::vector<TrackInfo>& out,
+                                  int& total) const
+{
+    out.clear();
+    total = 0;
+    if (impl_->db == nullptr) {
+        return make_error(ErrorCode::InvalidState, "library is not open");
+    }
+    if (query.limit <= 0) return Status::success();
+
+    // The page and the count share one WHERE fragment so the rows returned can
+    // never disagree with the total they were sliced out of.  append_filter()
+    // only ever appends " AND ..." clauses, so the WHERE itself is started here.
+    std::string where = " WHERE 1";
+    std::vector<Bind> binds;
+    append_filter(query, where, binds);
+
+    const std::string count_sql = std::string("SELECT COUNT(*) FROM tracks t") + where;
+    {
+        detail::Stmt st(impl_->db, count_sql.c_str());
+        if (!st.ok()) return detail::db_error(impl_->db, "prepare track count");
+        for (std::size_t i = 0; i < binds.size(); ++i) {
+            const int index = static_cast<int>(i) + 1;
+            if (binds[i].kind == BindKind::Text) {
+                st.bind_text(index, binds[i].text);
+            } else {
+                st.bind_int64(index, binds[i].number);
+            }
+        }
+        if (st.step() != SQLITE_ROW) return detail::db_error(impl_->db, "count tracks");
+        total = static_cast<int>(st.int64(0));
+    }
+    if (total == 0) return Status::success();
+
+    // Aliases ar/al/r all have to exist for sort_expression() to resolve, so
+    // the joins are repeated here even though the count above did not need them.
+    std::string sql = std::string(kTrackColumns) + R"SQL(
+       , COALESCE(r.rating, 0)
+  FROM tracks t
+  LEFT JOIN artists ar ON ar.id = t.primary_artist_id
+  LEFT JOIN albums  al ON al.id = t.album_id
+  LEFT JOIN track_ratings r ON r.fingerprint = t.fingerprint
+)SQL";
+    sql += where;
+    sql += " ORDER BY ";
+    sql += sort_expression(query.sort);
+    sql += query.ascending ? " ASC" : " DESC";
+    // A tie has to break deterministically or a page boundary can repeat or
+    // drop a row (docs/DATA_MODEL.md 6.7).
+    sql += ", t.id ASC LIMIT ?";
+    sql += std::to_string(binds.size() + 1);
+    sql += " OFFSET ?";
+    sql += std::to_string(binds.size() + 2);
+
+    detail::Stmt st(impl_->db, sql.c_str());
+    if (!st.ok()) return detail::db_error(impl_->db, "prepare track query");
+    for (std::size_t i = 0; i < binds.size(); ++i) {
+        const int index = static_cast<int>(i) + 1;
+        if (binds[i].kind == BindKind::Text) {
+            st.bind_text(index, binds[i].text);
+        } else {
+            st.bind_int64(index, binds[i].number);
+        }
+    }
+    st.bind_int64(static_cast<int>(binds.size()) + 1, query.limit);
+    st.bind_int64(static_cast<int>(binds.size()) + 2, query.offset);
+
+    while (st.step() == SQLITE_ROW) {
+        TrackInfo info;
+        Impl::read_track_row(st, info);
+        info.rating = static_cast<int>(st.int64(16));
+        out.push_back(std::move(info));
+    }
+    return Status::success();
+}
+
+Status LibraryStore::set_track_rating(std::int64_t track_id, int rating)
+{
+    if (impl_->db == nullptr) {
+        return make_error(ErrorCode::InvalidState, "library is not open");
+    }
+    if (rating < 0 || rating > 5) {
+        return make_error(ErrorCode::InvalidArgument, "rating must be 0-5");
+    }
+
+    // Ratings are keyed by fingerprint rather than by track id
+    // (docs/DATA_MODEL.md 2.14), so the id is resolved first.  A rating of 0 is
+    // a real value meaning "cleared" and is stored, not deleted.
+    std::string fingerprint;
+    {
+        detail::Stmt st(impl_->db, "SELECT fingerprint FROM tracks WHERE id = ?1");
+        if (!st.ok()) return detail::db_error(impl_->db, "prepare rating lookup");
+        st.bind_int64(1, track_id);
+        if (st.step() != SQLITE_ROW) {
+            return make_error(ErrorCode::NotFound, "no such track");
+        }
+        fingerprint = st.text(0);
+    }
+
+    detail::Stmt st(impl_->db, R"SQL(
+INSERT INTO track_ratings(fingerprint, rating, updated_at, updated_by)
+VALUES(?1, ?2, ?3, 'local')
+ON CONFLICT(fingerprint) DO UPDATE SET
+    rating = excluded.rating,
+    updated_at = excluded.updated_at,
+    updated_by = excluded.updated_by
+)SQL");
+    if (!st.ok()) return detail::db_error(impl_->db, "prepare rating upsert");
+    st.bind_text(1, fingerprint);
+    st.bind_int64(2, rating);
+    st.bind_int64(3, now_ms());
+    if (st.step() != SQLITE_DONE) return detail::db_error(impl_->db, "store rating");
+    return Status::success();
+}
+
+
+// ---------------------------------------------------------------------------
+// Deletion
+// ---------------------------------------------------------------------------
+
+Status LibraryStore::delete_tracks(const std::vector<std::int64_t>& track_ids, int& removed)
+{
+    removed = 0;
+    if (impl_->db == nullptr) {
+        return make_error(ErrorCode::InvalidState, "library is not open");
+    }
+    if (track_ids.empty()) return Status::success();
+
+    const Status begin = exec_sql(impl_->db, "BEGIN IMMEDIATE");
+    if (!begin) return begin;
+    auto rollback = [this](Status status) {
+        exec_sql(impl_->db, "ROLLBACK");
+        return status;
+    };
+
+    // A plain DELETE, deliberately.  docs/DATA_MODEL.md 2.4: the library does
+    // not sync, so a deletion is not something that has to travel anywhere --
+    // no tombstone, no `deleted_at`.  The cascade takes `track_files`,
+    // `track_artists` and `tracks_search`; playlist entries survive because
+    // their `track_id` is `ON DELETE SET NULL` and they fall back to `ref_*`.
+    //
+    // The consequence is honest and is documented: the audio file is untouched,
+    // so a later scan will register it again.  Removing the song from the
+    // library is a view-level action unless something also removes the file.
+    detail::Stmt del(impl_->db, "DELETE FROM tracks WHERE id = ?1");
+    if (!del.ok()) return rollback(detail::db_error(impl_->db, "prepare delete"));
+
+    for (const std::int64_t track_id : track_ids) {
+        del.reset();
+        del.bind_int64(1, track_id);
+        // An id that is already gone is skipped rather than an error: a table
+        // row and the library can disagree for a frame, and failing the whole
+        // batch over one stale id would leave a half-applied delete.
+        if (del.step() == SQLITE_DONE) ++removed;
+    }
+
+    const Status commit = exec_sql(impl_->db, "COMMIT");
+    if (!commit) return rollback(commit);
+    return Status::success();
+}
+
 }  // namespace mp3
 
 #else  // !MP3_HAVE_SQLITE3
@@ -723,6 +1186,30 @@ Status LibraryStore::load_tracks(const std::vector<std::int64_t>&, std::vector<T
 Status LibraryStore::track_count(int& out) const
 {
     out = 0;
+    return make_error(ErrorCode::NotSupported, "built without SQLite");
+}
+
+Status LibraryStore::load_groups(GroupKind, std::vector<LibraryGroup>& out) const
+{
+    out.clear();
+    return make_error(ErrorCode::NotSupported, "built without SQLite");
+}
+
+Status LibraryStore::query_tracks(const TrackQuery&, std::vector<TrackInfo>& out, int& total) const
+{
+    out.clear();
+    total = 0;
+    return make_error(ErrorCode::NotSupported, "built without SQLite");
+}
+
+Status LibraryStore::set_track_rating(std::int64_t, int)
+{
+    return make_error(ErrorCode::NotSupported, "built without SQLite");
+}
+
+Status LibraryStore::delete_tracks(const std::vector<std::int64_t>&, int& removed)
+{
+    removed = 0;
     return make_error(ErrorCode::NotSupported, "built without SQLite");
 }
 

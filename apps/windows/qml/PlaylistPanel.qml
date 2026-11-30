@@ -28,7 +28,19 @@ Rectangle {
     /// Reported back so the window can drop the sidebar when it gets too narrow.
     signal closeRequested()
 
-    color: Material.color(Material.Grey, Material.Shade900)
+    // `playlists` is a context property, so QML is free to evaluate these
+    // bindings before it exists (and again while the engine tears the scene
+    // down, after it is gone).  Reading an attribute of a null object throws
+    // "Cannot read property 'x' of null" -- eight times on every start, one per
+    // binding below.  These mirrors treat a missing controller as "not loaded
+    // yet", which is what it is: the list is simply empty for a frame.
+    readonly property var listModel: playlists ? playlists.playlists : null
+    readonly property var itemModel: playlists ? playlists.items : null
+    readonly property bool listAvailable: playlists ? playlists.available : false
+    readonly property string listError: playlists ? playlists.lastError : ""
+    readonly property string listName: playlists ? playlists.currentName : ""
+
+    color: Theme.colorBgBase
 
     ColumnLayout {
         anchors.fill: parent
@@ -42,14 +54,14 @@ Rectangle {
             Label {
                 Layout.fillWidth: true
                 text: "播放列表"
-                color: Material.color(Material.Grey, Material.Shade200)
-                font.pixelSize: 15
+                color: Theme.colorTextHeading
+                font.pixelSize: Theme.fontSubtitle
                 font.weight: Font.DemiBold
             }
 
             ToolButton {
                 text: "+"
-                font.pixelSize: 18
+                font.pixelSize: Theme.fontTitleLarge
                 Material.foreground: panel.accentColor
                 ToolTip.visible: hovered
                 ToolTip.text: "新建播放列表"
@@ -58,8 +70,8 @@ Rectangle {
 
             ToolButton {
                 text: "\u00D7"
-                font.pixelSize: 18
-                Material.foreground: Material.color(Material.Grey, Material.Shade400)
+                font.pixelSize: Theme.fontTitleLarge
+                Material.foreground: Theme.colorTextTertiary
                 ToolTip.visible: hovered
                 ToolTip.text: "收起播放列表"
                 onClicked: panel.closeRequested()
@@ -72,7 +84,7 @@ Rectangle {
             Layout.preferredHeight: Math.max(90, Math.min(180, panel.height * 0.32))
             clip: true
             boundsBehavior: Flickable.StopAtBounds
-            model: playlists.playlists
+            model: panel.listModel
 
             delegate: Item {
                 id: playlistRow
@@ -85,12 +97,11 @@ Rectangle {
 
                 Rectangle {
                     anchors.fill: parent
-                    radius: 8
+                    radius: Theme.radiusBase
                     color: playlistList.currentIndex === playlistRow.index
-                           ? Qt.rgba(panel.accentColor.r, panel.accentColor.g,
-                                     panel.accentColor.b, 0.24)
+                           ? Theme.colorRowSelected
                            : (playlistMouse.containsMouse
-                              ? Material.color(Material.Grey, Material.Shade800)
+                              ? Theme.colorBgElevated
                               : "transparent")
                 }
 
@@ -100,8 +111,8 @@ Rectangle {
                     anchors.rightMargin: 10
                     verticalAlignment: Text.AlignVCenter
                     text: playlistRow.name + "  (" + playlistRow.count + ")"
-                    color: Material.color(Material.Grey, Material.Shade100)
-                    font.pixelSize: 13
+                    color: Theme.colorTextPrimary
+                    font.pixelSize: Theme.fontBody
                     elide: Text.ElideRight
                 }
 
@@ -135,7 +146,7 @@ Rectangle {
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: 1
-            color: Material.color(Material.Grey, Material.Shade800)
+            color: Theme.colorBgElevated
         }
 
         RowLayout {
@@ -144,11 +155,11 @@ Rectangle {
 
             Label {
                 Layout.fillWidth: true
-                text: playlists.currentName.length > 0
-                      ? playlists.currentName
+                text: panel.listName.length > 0
+                      ? panel.listName
                       : "（未选择）"
-                color: Material.color(Material.Grey, Material.Shade300)
-                font.pixelSize: 13
+                color: Theme.colorTextSecondary
+                font.pixelSize: Theme.fontBody
                 font.weight: Font.DemiBold
                 elide: Text.ElideRight
             }
@@ -160,7 +171,7 @@ Rectangle {
             Layout.fillHeight: true
             clip: true
             boundsBehavior: Flickable.StopAtBounds
-            model: playlists.items
+            model: panel.itemModel
 
             // Pending reorder.  -1 means no drag in progress.
             property int dragFrom: -1
@@ -213,7 +224,7 @@ Rectangle {
             // numbers mean different songs, and acting on them would hit the
             // wrong rows.
             Connections {
-                target: playlists.items
+                target: panel.itemModel
                 function onModelReset() {
                     itemList.clearSelection()
                     itemList.lastClickedRow = -1
@@ -232,12 +243,11 @@ Rectangle {
 
                 Rectangle {
                     anchors.fill: parent
-                    radius: 8
+                    radius: Theme.radiusBase
                     color: itemList.isSelected(entry.index)
-                           ? Qt.rgba(panel.accentColor.r, panel.accentColor.g,
-                                     panel.accentColor.b, 0.22)
+                           ? Theme.colorRowSelected
                            : (entryMouse.containsMouse
-                              ? Material.color(Material.Grey, Material.Shade800)
+                              ? Theme.colorBgElevated
                               : "transparent")
                 }
 
@@ -263,8 +273,8 @@ Rectangle {
                     Label {
                         Layout.fillWidth: true
                         text: entry.title
-                        color: Material.color(Material.Grey, Material.Shade100)
-                        font.pixelSize: 13
+                        color: Theme.colorTextPrimary
+                        font.pixelSize: Theme.fontBody
                         elide: Text.ElideRight
                         opacity: (itemList.dragFrom === entry.index) ? 0.4 : 1.0
                     }
@@ -273,8 +283,8 @@ Rectangle {
                         Layout.fillWidth: true
                         visible: entry.subtitle.length > 0
                         text: entry.subtitle
-                        color: Material.color(Material.Grey, Material.Shade500)
-                        font.pixelSize: 11
+                        color: Theme.colorTextQuaternary
+                        font.pixelSize: Theme.fontSmall
                         elide: Text.ElideRight
                     }
 
@@ -286,8 +296,8 @@ Rectangle {
                     anchors.rightMargin: 10
                     anchors.verticalCenter: parent.verticalCenter
                     text: entry.durationText
-                    color: Material.color(Material.Grey, Material.Shade600)
-                    font.pixelSize: 11
+                    color: Theme.colorTextDisabled
+                    font.pixelSize: Theme.fontSmall
                 }
 
                 MouseArea {
@@ -409,20 +419,20 @@ Rectangle {
         // not survive a restart either.
         Label {
             Layout.fillWidth: true
-            visible: !playlists.available
+            visible: !panel.listAvailable
             wrapMode: Text.WordWrap
-            text: "播放列表功能不可用：" + playlists.lastError
-            color: "#F2B8B5"
-            font.pixelSize: 11
+            text: "播放列表功能不可用：" + panel.listError
+            color: Theme.colorErrorText
+            font.pixelSize: Theme.fontSmall
         }
 
         Label {
             Layout.fillWidth: true
-            visible: playlists.available && playlists.lastError.length > 0
+            visible: panel.listAvailable && panel.listError.length > 0
             wrapMode: Text.WordWrap
-            text: playlists.lastError
-            color: "#F2B8B5"
-            font.pixelSize: 11
+            text: panel.listError
+            color: Theme.colorErrorText
+            font.pixelSize: Theme.fontSmall
         }
     }
 

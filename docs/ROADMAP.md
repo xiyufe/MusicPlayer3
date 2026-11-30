@@ -65,9 +65,9 @@
 目标：不用每次手动找文件。
 
 - [x] 曲库核心 + 播放列表/播放队列接入（2026-11-29，`LibraryStore`、`register_file()`、指纹、条目只存 `track_id`；界面未做）
-- [ ] SQLite 媒体库：扫描目录、增量更新、删除失效条目（T-C14）
-- [ ] 按艺术家/专辑/文件夹浏览
-- [ ] 搜索（标题、艺术家、专辑）
+- [x] SQLite 媒体库：扫描目录、增量更新、删除失效条目（T-C14，2026-11-29 完成；设置页「曲库」可添加文件夹、三态勾选、立即扫描）
+- [x] 按文件夹/艺术家/专辑/流派/年代浏览（T-H20，2026-11-30 完成；左栏九个分类 + 分组列表，另有艺术家专辑与星级）
+- [x] 搜索（标题、艺术家、专辑）（T-H20，2026-11-30 完成；`LIKE` + 150 ms 防抖，叠加在当前分类上而非替换）
 - [ ] 封面缓存（缩略图按需生成，不每次读原图）
 - [ ] 播放统计（播放次数、最近播放）
 - [x] **曲库成为唯一的标签来源**（T-C13，2026-11-29 完成）：建表按 [DATA_MODEL.md](DATA_MODEL.md) §2.2–2.5 一次建全 `artists` + `albums` + `tracks` + `track_files`，不建临时简化版（`tracks` 的 `album_id`/`primary_artist_id` 是外键，先放纯文本列再拆表等于 schema 改两次）；`artists`/`albums` 的 `pinyin_key` 与 `tracks.work_key` 可留 NULL 等扫描器填，`tracks.fingerprint` 不行（`NOT NULL UNIQUE`）。播放列表与播放队列不再各存一份标签，条目只登记 `track_id`，显示时读 `tracks`；`play_queue_sources` 的 `title`/`artist`/`album`/`duration_ms` 四列删除（v0.2 已建表，需迁移）。

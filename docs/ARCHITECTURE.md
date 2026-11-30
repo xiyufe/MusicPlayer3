@@ -202,6 +202,16 @@ struct Status {
 - 所以默认关、走我们自己的配色方案；设置里给开关（`ui.dynamic_color`，`device` 作用域——壁纸是设备相关的）。开启后动态取色覆盖主色，但**强调色与语义色仍由我们控制**，避免"danger 按钮变成绿色"这类事故。
 - 深色模式不在这里讨论：它是默认跟随系统的，不属于"风格选项"。
 
+**④ 不引入第三方 QML 组件库，只借鉴其 token 结构。**
+
+2026-11-29 评估 HuskarUI（0.7.0.1，MIT）后否决：Qt 私有头强依赖、strip 后 10.6 MB 占 Windows 包预算 27%、常驻 private +18.7 MB、单人维护 65 star（本仓库 DEPENDENCIES §2 第 2 条判据）、Ant Design 与上面的 Material 3 定案冲突。实测数据与源码级限制见 [DEPENDENCIES.md](DEPENDENCIES.md) §3.4。
+
+借鉴的是它的**组织方式**而不是代码：把设计规格收成一个 QML 单例（`apps/windows/qml/Theme.qml`），控件只引用 token 不写字面量。这条与上面「设计规格集中一份」是同一件事的两面——那份规格要有一个代码里的落点，否则它只是文档。
+
+这个落点已经建成（T-H18，2026-11-29）：`apps/windows/qml/Theme.qml` 是 Windows 端唯一的设计规格来源，`apps/windows/qml/` 下的 QML 不再出现 `Material.color(...)`、`Material.Shade*`、字面 hex 或数字字号。迁移经像素级比对验证（内容区 `diff>3` 像素数为 0），即"翻译而非发挥"在实现层面成立。
+
+一处平台缺陷需要记在这里，因为它影响"两端曲线一致"这条规格：**Qt 6.12.1 的 QML `easing.bezierCurve` 赋值无效**，Material 3 的 cubic-bezier 控制点无法直接用于 Windows 端动画。当前做法是取最接近各自 M3 目标的 Qt 命名曲线（`OutCubic`/`OutExpo`/`InCubic`，全区间最大误差 0.132/0.155/0.046），因此**Windows 端动效曲线与 Android 端不是数值相同，而是形状近似**。这是已知偏差，不是疏漏；Qt 修复后换回 bezier 数组即可，其余代码不动。数据与排查方法见 [KNOWN_ISSUES.md](KNOWN_ISSUES.md) 第 2 条。
+
 ### 由此产生的硬约束
 
 - **Android 15 起对 targetSdk 35 的应用强制 edge-to-edge**（内容延伸到状态栏与手势条之下），SafeArea 不是可选项，必须从一开始按"沉浸式 + 安全区避让"设计。这是平台要求，不是风格选择。

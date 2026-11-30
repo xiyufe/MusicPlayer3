@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace mp3::detail {
 
@@ -58,6 +59,24 @@ FileStat file_stat(const std::string& utf8_path);
 /// 256 KiB windows of the fingerprint, so a short read is a real error and not
 /// something to paper over.
 bool read_at(std::FILE* file, std::int64_t offset, void* buffer, std::size_t size);
+
+/// One entry of a directory listing.  `name` is the file name only, not a path.
+struct DirEntry {
+    std::string name;
+    bool is_directory = false;
+};
+
+/// List the immediate children of `utf8_dir` into `out` (cleared first).
+///
+/// Returns false when the directory cannot be read at all; an empty directory
+/// is true with an empty `out`.  The distinction matters to the scanner: a
+/// folder it cannot open is skipped with a warning, not treated as deleted
+/// content.  "." and ".." are omitted.  Order is whatever the OS returns.
+///
+/// Hidden entries are included on purpose -- docs/DATA_MODEL.md 2.8.1.3 says
+/// the folder tree shows hidden directories, and a music folder starting with
+/// '.' is unusual but not something to silently drop.
+bool list_directory(const std::string& utf8_dir, std::vector<DirEntry>& out);
 
 }  // namespace mp3::detail
 

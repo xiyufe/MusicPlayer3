@@ -12,6 +12,7 @@
 
 #    include <cstdlib>
 #else
+#    include <dirent.h>
 #    include <sys/stat.h>
 #endif
 
@@ -119,6 +120,84 @@ FileStat file_stat(const std::string& utf8_path)
 #endif
     out.valid = true;
     return out;
+}
+
+bool list_directory(const std::string& utf8_dir, std::vector<DirEntry>& out)
+{
+    out.clear();
+    if (utf8_dir.empty()) return false;
+
+#if defined(_WIN32)
+    const std::wstring wide_dir = utf8_to_wide(utf8_dir);
+    if (wide_dir.empty()) return false;
+
+    // "dir\\*" -- FindFirstFileW wants a pattern, not a directory name.  A
+    // trailing separator is already gone from the normalised paths the scanner
+    // passes in, but a caller may hand us one, so drop it here rather than
+    // producing "dir\\\\*".
+    std::wstring pattern = wide_dir;
+    while (pattern.size() > 1 && (pattern.back() == L'\\' || pattern.back() == L'/')) {
+        pattern.pop_back();
+    }
+    pattern += L"\\*";
+
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW(pattern.c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return false;
+
+    do {
+        const std::wstring name(data.cFileName);
+        if (name == L"." || name == L"..") continue;
+
+        DirEntry entry;
+        // UTF-16 to UTF-8.  A name that does not convert is skipped: it cannot
+        // be opened again by path, so listing it would only produce an error
+        // one step later.
+        const int size = WideCharToMultiByte(CP_UTF8, 0, name.data(),
+                                             static_cast<int>(name.size()), nullptr, 0,
+                                             nullptr, nullptr);
+        if (size <= 0) continue;
+        entry.name.resize(static_cast<std::size_t>(size));
+        WideCharToMultiByte(CP_UTF8, 0, name.data(), static_cast<int>(name.size()),
+                            entry.name.data(), size, nullptr, nullptr);
+        entry.is_directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        out.push_back(std::move(entry));
+    } while (FindNextFileW(find, &data) != 0);
+
+    const DWORD last_error = GetLastError();
+    FindClose(find);
+    // ERROR_NO_MORE_FILES is how the loop above normally ends; anything else
+    // means the listing stopped early and the caller must not treat the partial
+    // result as the whole directory (it would mark present files as missing).
+    return last_error == ERROR_NO_MORE_FILES;
+#else
+    DIR* dir = opendir(utf8_dir.c_str());
+    if (dir == nullptr) return false;
+
+    errno = 0;
+    for (;;) {
+        const dirent* item = readdir(dir);
+        if (item == nullptr) break;
+        const std::string name(item->d_name);
+        if (name == "." || name == "..") continue;
+
+        DirEntry entry;
+        entry.name = name;
+        entry.is_directory = item->d_type == DT_DIR;
+        if (item->d_type == DT_UNKNOWN) {
+            // Some filesystems (and most FUSE mounts) do not report a type in
+            // readdir; one stat per such entry is the price of correctness.
+            struct stat info {};
+            const std::string full = utf8_dir + "/" + name;
+            if (stat(full.c_str(), &info) == 0) entry.is_directory = S_ISDIR(info.st_mode);
+        }
+        out.push_back(std::move(entry));
+    }
+
+    const bool complete = errno == 0;
+    closedir(dir);
+    return complete;
+#endif
 }
 
 }  // namespace mp3::detail

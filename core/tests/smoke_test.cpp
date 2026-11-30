@@ -8,7 +8,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <thread>
+
+#if defined(_WIN32)
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#endif
 
 #include "mp3/audio_format.h"
 #include "mp3/audio_output.h"
@@ -93,6 +100,84 @@ void test_extensions()
     // backend cannot deliver.  `.dsf` (the other DSD container) does work.
     check(!mp3::is_extension_supported("dff"), "dff not listed (no DSDIFF demuxer)");
     check(mp3::is_extension_supported("dsf"), "dsf still listed");
+}
+
+/// Write `bytes` to `path`, truncating.  Returns false when the file cannot be
+/// created, which would make the following checks meaningless.
+bool write_bytes(const std::string& path, const std::string& bytes)
+{
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+    if (file == nullptr) return false;
+    const std::size_t written = std::fwrite(bytes.data(), 1, bytes.size(), file);
+    std::fclose(file);
+    return written == bytes.size();
+}
+
+void test_file_signatures()
+{
+    std::printf("[file signatures]\n");
+    const std::string dir = "signature_test";
+#if defined(_WIN32)
+    _mkdir(dir.c_str());
+#else
+    ::mkdir(dir.c_str(), 0755);
+#endif
+
+    const std::string body(64, '\0');
+    // Heads are assembled from std::string pieces, never from a C literal with
+    // embedded NULs: `\x00A` in a literal is greedily read as one 0x0A byte, and
+    // `const char* + std::string` stops at the first NUL.
+    const std::string nul2(2, '\0');
+    const std::string nul4(4, '\0');
+    const auto bytes = [](std::initializer_list<int> values) {
+        std::string out;
+        for (int value : values) out.push_back(static_cast<char>(value));
+        return out;
+    };
+
+    struct Case {
+        const char* name;
+        std::string head;
+        bool expected;
+        const char* what;
+    };
+    const Case cases[] = {
+        {"real.flac", "fLaC" + body, true, "FLAC signature accepted"},
+        {"real.ogg", "OggS" + body, true, "Ogg signature accepted"},
+        {"real.m4a", nul4 + "ftypM4A " + body, true, "MP4 ftyp accepted at offset 4"},
+        {"real.mp3", "ID3" + bytes({0x04}) + nul2 + body, true, "ID3v2 tag accepted"},
+        {"real.wav", "RIFF" + nul4 + "WAVEfmt " + body, true, "RIFF/WAVE accepted"},
+        {"real.aiff", "FORM" + nul4 + "AIFF" + body, true, "FORM/AIFF accepted"},
+        {"fake.mp3", bytes({0xFF, 0xD8, 0xFF, 0xE0}) + body, false,
+         "JPEG renamed to .mp3 rejected"},
+        {"fake.flac", bytes({0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}) + body,
+         false, "PNG renamed to .flac rejected"},
+        {"fake.wav", "RIFF" + nul4 + "AVI LIST" + body, false, "RIFF/AVI rejected"},
+        {"fake.aiff", "FORM" + nul4 + "ILBM" + body, false, "FORM/ILBM rejected"},
+        {"fake.m4a", "PK" + bytes({0x03, 0x04}) + body, false, "ZIP renamed to .m4a rejected"},
+        {"fake.ogg", "Rar!" + bytes({0x1A, 0x07, 0x00}) + body, false,
+         "RAR renamed to .ogg rejected"},
+        {"fake.mp3", "%PDF-1.7" + body, false, "PDF renamed to .mp3 rejected"},
+        // No signature and a known extension: the extension has the last word.
+        {"raw.aac", std::string(64, 'q'), true, "signatureless file with known extension kept"},
+        // No signature and an unknown extension: rejected.
+        {"raw.bin", std::string(64, 'q'), false, "signatureless file with unknown extension dropped"},
+        // No extension at all, but a real signature: kept.
+        {"real_noext", "fLaC" + body, true, "signature wins over a missing extension"},
+    };
+
+    for (const Case& c : cases) {
+        const std::string path = dir + "/" + c.name;
+        if (!write_bytes(path, c.head)) {
+            check(false, "could not write the fixture");
+            continue;
+        }
+        check(mp3::is_file_supported(path) == c.expected, c.what);
+        std::remove(path.c_str());
+    }
+    check(!mp3::is_file_supported(""), "empty path is not supported");
+    check(!mp3::is_file_supported(dir + "/does_not_exist.flac"),
+          "a missing file is not supported");
 }
 
 void test_decoder_stub()
@@ -192,6 +277,7 @@ int main()
     test_status();
     test_audio_format();
     test_extensions();
+    test_file_signatures();
     test_decoder_stub();
     test_null_output();
 

@@ -397,6 +397,19 @@ int PlaylistController::addQueueRows(const QString& uid, const QVariantList& row
     return appendItems(uid, items);
 }
 
+int PlaylistController::addPaths(const QString& uid, const QStringList& paths)
+{
+    std::vector<PlaylistItem> items;
+    items.reserve(static_cast<std::size_t>(paths.size()));
+    for (const QString& path : paths) {
+        if (path.isEmpty()) continue;
+        PlaylistItem item;
+        item.path = path.toStdString();
+        items.push_back(std::move(item));
+    }
+    return appendItems(uid, items);
+}
+
 int PlaylistController::addItemRows(const QString& uid, const QVariantList& rows)
 {
     if (current_index_ < 0 || current_index_ >= static_cast<int>(playlist_rows_.size())) {
