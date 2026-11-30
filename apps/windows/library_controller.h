@@ -198,6 +198,11 @@ class LibraryController : public QObject {
     Q_PROPERTY(double scanPercent READ scanPercent NOTIFY scanProgressChanged)
     Q_PROPERTY(QString scanStatus READ scanStatus NOTIFY scanProgressChanged)
     Q_PROPERTY(bool scanOnStart READ scanOnStart NOTIFY scanOnStartChanged)
+    /// Whether removing a track from the library also deletes the audio file.
+    /// Off by default: deleting a file is not something a mis-click should be
+    /// able to do, and the delete confirmation says which of the two it is.
+    Q_PROPERTY(bool deleteFilesOnRemoval READ deleteFilesOnRemoval NOTIFY
+                   deleteFilesOnRemovalChanged)
     Q_PROPERTY(bool hasFolders READ hasFolders NOTIFY foldersChanged)
     Q_PROPERTY(int folderCount READ folderCount NOTIFY foldersChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
@@ -234,6 +239,7 @@ public:
     [[nodiscard]] double scanPercent() const;
     [[nodiscard]] QString scanStatus() const;
     [[nodiscard]] bool scanOnStart() const;
+    [[nodiscard]] bool deleteFilesOnRemoval() const;
     [[nodiscard]] bool hasFolders() const;
     /// Number of explicit rows, which is what the first-level description
     /// counts: "3 folders" means three rows the user added, not three rows the
@@ -266,6 +272,7 @@ public:
     Q_INVOKABLE void startScan();
     Q_INVOKABLE void cancelScan();
     Q_INVOKABLE void setScanOnStart(bool value);
+    Q_INVOKABLE void setDeleteFilesOnRemoval(bool value);
     Q_INVOKABLE void clearError();
 
     /// Re-read library_folders and rebuild the tree.  Exposed for the page to
@@ -328,6 +335,14 @@ public:
     /// Returns how many tracks were removed.
     Q_INVOKABLE int deleteTracks(const QVariantList& rows);
 
+    /// Empty the library (T-C16): every track, artist and album row goes, the
+    /// audio files stay.  Folder choices, playlists, the queue, the ratings and
+    /// the play history all survive -- they are separate tables, and the ratings
+    /// and history are keyed by fingerprint so they come back with the files.
+    ///
+    /// Returns how many tracks were removed, or -1 on failure.
+    Q_INVOKABLE int clearLibrary();
+
     void setPlayerController(PlayerController* player);
 
 signals:
@@ -336,6 +351,7 @@ signals:
     void scanningChanged();
     void scanProgressChanged();
     void scanOnStartChanged();
+    void deleteFilesOnRemovalChanged();
     void lastErrorChanged();
     void scanFinished(int newFiles, int renamedFiles, int updatedFiles, int missingFiles,
                       bool cancelled);

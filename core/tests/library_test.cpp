@@ -941,6 +941,82 @@ void test_ratings()
     check(!store.set_track_rating(999999, 3).ok(), "rating an unknown track fails");
 }
 
+void test_clear_library()
+{
+    std::printf("test_clear_library\n");
+    const std::string db = temp_db_path("clear.db");
+    remove_db(db);
+
+    mp3::LibraryStore store;
+    if (!store.open(db).ok()) {
+        check(false, "open");
+        return;
+    }
+    if (!build_query_fixture(store)) {
+        check(false, "write fixture");
+        return;
+    }
+
+    std::int64_t banana_id = 0;
+    {
+        std::vector<mp3::TrackInfo> rows;
+        int total = 0;
+        store.query_tracks(mp3::TrackQuery{}, rows, total);
+        for (const mp3::TrackInfo& row : rows) {
+            if (row.title == "Banana") banana_id = row.id;
+        }
+    }
+    check(banana_id != 0, "the track to rate is findable");
+    check(store.set_track_rating(banana_id, 5).ok(), "a rating is stored");
+
+    int removed = 0;
+    check(store.clear_library(removed).ok(), "clearing the library works");
+    check_int("every track is counted as removed", removed, 5);
+
+    int count = -1;
+    check(store.track_count(count).ok(), "track_count still answers");
+    check_int("no tracks are left", count, 0);
+
+    {
+        std::vector<mp3::TrackInfo> rows;
+        int total = -1;
+        check(store.query_tracks(mp3::TrackQuery{}, rows, total).ok(), "query still works");
+        check_int("a query returns nothing", total, 0);
+        check(rows.empty(), "a query returns no rows");
+    }
+
+    // Artists and albums have no cascade from tracks (they are SET NULL from
+    // tracks, the other way round), so they are the part most likely to be left
+    // behind by a naive clear.
+    for (const mp3::GroupKind kind :
+         {mp3::GroupKind::Artist, mp3::GroupKind::Album, mp3::GroupKind::ArtistAlbum}) {
+        std::vector<mp3::LibraryGroup> groups;
+        check(store.load_groups(kind, groups).ok(), "group list still works");
+        check(groups.empty(), "no groups are left");
+    }
+
+    // Ratings are keyed by fingerprint in their own table, so they outlive a
+    // clear and come back when the file is registered again.  That is the
+    // documented behaviour: the library is a view, the rating is about the song.
+    // Read back through query_tracks() -- load_track() does not join the ratings
+    // table, only the browsing query does.
+    {
+        mp3::RegisterResult again;
+        const std::string path = fixture("b.wav");
+        check(store.register_file(path, again).ok(), "a file registers again after a clear");
+        check(again.track_id != 0, "the re-registered track has an id");
+
+        std::vector<mp3::TrackInfo> rows;
+        int total = 0;
+        check(store.query_tracks(mp3::TrackQuery{}, rows, total).ok(), "the new row is queryable");
+        check_int("one track is back", total, 1);
+        if (!rows.empty()) {
+            check_str("it is the same song", rows[0].title, "Banana");
+            check_int("the rating survived the clear", rows[0].rating, 5);
+        }
+    }
+}
+
 void test_pinyin_order()
 {
     std::printf("test_pinyin_order\n");
@@ -1015,6 +1091,7 @@ int main()
     test_query_filters();
     test_search();
     test_ratings();
+    test_clear_library();
     test_pinyin_order();
 
     if (g_failures == 0) {

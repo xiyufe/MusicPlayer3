@@ -69,6 +69,15 @@ struct TrackInfo {
 
     /// Star rating 0-5; 0 means unrated (docs/DATA_MODEL.md 2.14).
     int rating = 0;
+
+    /// Statistics aggregation key, frozen when the track was registered
+    /// (docs/DATA_MODEL.md 2.10).  Empty for a file with no artist or title tag,
+    /// which is what makes it "unidentified" for the play counters.
+    ///
+    /// Read from `tracks.work_key` rather than recomputed here: the key is built
+    /// from the *resolved* artist name, and recomputing it from raw tags would
+    /// produce a different string for the same recording.
+    std::string work_key;
 };
 
 /// What register_file() did.
@@ -201,6 +210,19 @@ public:
     ///
     /// Returns the number of tracks actually removed in `removed`.
     Status delete_tracks(const std::vector<std::int64_t>& track_ids, int& removed);
+
+    /// Empty the library: every row in `tracks`, `artists`, `albums`,
+    /// `track_artists` and `tracks_search`.  Audio files are not touched, and
+    /// neither are `library_folders`, the playlists, the queue, the ratings or
+    /// the play history -- those are separate tables that only reference tracks
+    /// by `fingerprint` or by a `track_id` that becomes NULL.
+    ///
+    /// Runs `VACUUM` afterwards: after deleting a hundred thousand rows the file
+    /// keeps its old size otherwise, and the whole point of this button is to
+    /// start over from nothing.
+    ///
+    /// Returns the number of tracks removed in `removed`.
+    Status clear_library(int& removed);
 
     /// Fast path of register_file(): look a path up without touching the file.
     /// Returns NotFound when the path is not registered.

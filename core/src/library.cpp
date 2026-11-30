@@ -421,6 +421,7 @@ struct LibraryStore::Impl {
         out.bitrate = static_cast<int>(st.int64(13));
         out.has_local_file = st.int64(14) != 0;
         out.path = st.text(15);
+        out.work_key = st.text(16);
     }
 };
 
@@ -446,7 +447,8 @@ SELECT t.id,
        t.has_local_file,
        COALESCE((SELECT f.file_path FROM track_files f
                   WHERE f.track_id = t.id AND f.present = 1
-                  ORDER BY f.id LIMIT 1), '')
+                  ORDER BY f.id LIMIT 1), ''),
+       COALESCE(t.work_key, '')
 )SQL";
 
 /// The FROM half that kTrackColumns expects.  Kept separate so query_tracks()
@@ -802,6 +804,52 @@ VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?5, ?6, ?8)
 // Lookups
 // ---------------------------------------------------------------------------
 
+Status LibraryStore::clear_library(int& removed)
+{
+    removed = 0;
+    if (impl_->db == nullptr) {
+        return make_error(ErrorCode::InvalidState, "library is not open");
+    }
+
+    // Counted before the delete so the caller can report what happened; the
+    // tracks table is the one the user thinks of as "the library".
+    {
+        detail::Stmt count(impl_->db, "SELECT COUNT(*) FROM tracks");
+        if (!count.ok()) return detail::db_error(impl_->db, "count tracks");
+        if (count.step() == SQLITE_ROW) removed = static_cast<int>(count.int64(0));
+    }
+
+    const Status begin = exec_sql(impl_->db, "BEGIN IMMEDIATE");
+    if (!begin) return begin;
+    auto rollback = [this](Status status) {
+        exec_sql(impl_->db, "ROLLBACK");
+        return status;
+    };
+
+    // Order matters only for the tables without a cascade: `tracks` has to go
+    // first so `track_files` / `track_artists` / `tracks_search` go with it, and
+    // `artists` / `albums` are referenced by `tracks` with SET NULL, so they
+    // have to be deleted explicitly afterwards.  `library_folders`, the
+    // playlists, the queue, `track_ratings` and the play history are left alone:
+    // they are configured or authored by the user, and the ratings and history
+    // are keyed by fingerprint so they survive a rescan.
+    for (const char* sql : {"DELETE FROM tracks",
+                            "DELETE FROM albums",
+                            "DELETE FROM artists"}) {
+        const Status status = exec_sql(impl_->db, sql);
+        if (!status) return rollback(status);
+    }
+
+    const Status commit = exec_sql(impl_->db, "COMMIT");
+    if (!commit) return rollback(commit);
+
+    // Outside the transaction: VACUUM cannot run inside one.  A failure here is
+    // not worth reporting -- the library is empty either way, the file is just
+    // still fat.
+    exec_sql(impl_->db, "VACUUM");
+    return Status::success();
+}
+
 Status LibraryStore::find_track_by_path(const std::string& path, std::int64_t& track_id) const
 {
     track_id = 0;
@@ -1045,7 +1093,7 @@ Status LibraryStore::query_tracks(const TrackQuery& query, std::vector<TrackInfo
     while (st.step() == SQLITE_ROW) {
         TrackInfo info;
         Impl::read_track_row(st, info);
-        info.rating = static_cast<int>(st.int64(16));
+        info.rating = static_cast<int>(st.int64(17));
         out.push_back(std::move(info));
     }
     return Status::success();
@@ -1208,6 +1256,12 @@ Status LibraryStore::set_track_rating(std::int64_t, int)
 }
 
 Status LibraryStore::delete_tracks(const std::vector<std::int64_t>&, int& removed)
+{
+    removed = 0;
+    return make_error(ErrorCode::NotSupported, "built without SQLite");
+}
+
+Status LibraryStore::clear_library(int& removed)
 {
     removed = 0;
     return make_error(ErrorCode::NotSupported, "built without SQLite");

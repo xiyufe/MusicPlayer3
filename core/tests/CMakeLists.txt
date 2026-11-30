@@ -164,3 +164,17 @@ add_test(NAME core.library_scanner COMMAND mp3_library_scanner_test)
 set_tests_properties(core.library_scanner PROPERTIES TIMEOUT 120)
 set_tests_properties(core.library_scanner PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Play statistics.  Real SQLite file: the interesting behaviour lives in SQL --
+# the v_stats view, the additive per-device rows, and the local_day() function
+# registered on the connection -- so a stubbed store would test nothing.  The
+# cases are the ones a happy path hides: a threshold changed after the fact, a
+# hidden work that comes back with only its new plays, and history rows deleted
+# without shrinking the totals.
+add_executable(mp3_play_stats_test play_stats_test.cpp)
+target_link_libraries(mp3_play_stats_test PRIVATE mp3_core)
+target_compile_options(mp3_play_stats_test PRIVATE ${MP3_WARNING_FLAGS})
+add_test(NAME core.play_stats COMMAND mp3_play_stats_test)
+set_tests_properties(core.play_stats PROPERTIES TIMEOUT 60)
+set_tests_properties(core.play_stats PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")

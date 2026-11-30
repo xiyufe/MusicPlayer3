@@ -984,11 +984,18 @@ Rectangle {
 
                 Text {
                     Layout.fillWidth: true
-                    // No promise that a later scan will skip it: the library keeps
-                    // no record of a deletion (docs/DATA_MODEL.md 2.4), so the file
-                    // staying on disk means the next scan will register it again.
-                    text: "音频文件不会被删除。下次扫描时，它还会被重新加回曲库。"
-                    color: Theme.colorTextSecondary
+                    // The two branches are not variations on a theme, they are the
+                    // two different outcomes, and the setting is what decides
+                    // which one happens.  The no-delete branch cannot promise that
+                    // a later scan will skip the song: the library keeps no record
+                    // of a deletion (docs/DATA_MODEL.md 2.4), so a file left on
+                    // disk is registered again by the next scan.
+                    text: library.deleteFilesOnRemoval
+                        ? "音频文件会一并删除，无法撤销。"
+                        : "音频文件不会被删除。下次扫描时，它还会被重新加回曲库。"
+                    color: library.deleteFilesOnRemoval
+                        ? Theme.colorErrorText
+                        : Theme.colorTextSecondary
                     font.pixelSize: Theme.fontBodySmall
                     wrapMode: Text.WordWrap
                 }
@@ -1007,7 +1014,7 @@ Rectangle {
                     }
 
                     Button {
-                        text: "删除"
+                        text: library.deleteFilesOnRemoval ? "删除文件和记录" : "删除"
                         flat: true
                         implicitHeight: 30
                         Material.foreground: Theme.colorErrorText

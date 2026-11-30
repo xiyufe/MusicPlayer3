@@ -488,20 +488,23 @@ Rectangle {
                         Layout.fillWidth: true
                         title: "可从磁盘中删除"
                         description: "从曲库删除曲目时连同源文件删除"
-                        todo: true
-                        Switch { enabled: false; checked: false }
+                        Switch {
+                            checked: library.deleteFilesOnRemoval
+                            enabled: library.available
+                            onToggled: library.setDeleteFilesOnRemoval(checked)
+                        }
                     }
 
                     SettingsRow {
                         Layout.fillWidth: true
                         title: "清空曲库"
                         description: "删除曲库里的曲目与文件记录，保留文件夹选择、播放列表和队列"
-                        todo: true
                         Button {
                             text: "清空…"
                             flat: true
-                            enabled: false
-                            Material.foreground: Theme.colorTextSecondary
+                            enabled: library.available && library.trackTotal > 0
+                            Material.foreground: Theme.colorErrorText
+                            onClicked: clearOverlay.open()
                         }
                     }
 
@@ -727,6 +730,89 @@ Rectangle {
                     }
                 }
             }
+            }
+        }
+    }
+
+    // Hand-written rather than Material Dialog: the dialog's implicitHeight
+    // comes from its content while a wrapping Text's width comes from that
+    // height, and the two feed each other into a binding loop that never
+    // converges.  A panel sized by its column has no such self-reference.
+    Rectangle {
+        id: clearOverlay
+        anchors.fill: parent
+        z: 20
+        visible: false
+        color: Theme.colorScrim
+
+        function open() { visible = true }
+
+        // Swallow clicks that would otherwise reach the rows underneath.
+        MouseArea { anchors.fill: parent }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(420, clearOverlay.width - 48)
+            height: clearColumn.implicitHeight + Theme.spacingLg * 2
+            radius: Theme.radiusBase
+            color: Theme.colorBgElevated
+            border.color: Theme.colorBorder
+            border.width: 1
+
+            ColumnLayout {
+                id: clearColumn
+                anchors.fill: parent
+                anchors.margins: Theme.spacingLg
+                spacing: Theme.spacingMd
+
+                Text {
+                    Layout.fillWidth: true
+                    text: "清空曲库？"
+                    color: Theme.colorTextPrimary
+                    font.pixelSize: Theme.fontSubtitle
+                    font.weight: Font.DemiBold
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    // The second sentence is the one that matters: an empty
+                    // library with the folders still configured refills itself on
+                    // the next scan, and re-fingerprinting takes time.
+                    text: "会删除已登记到曲库的 " + library.trackTotal + " 首曲目，不删除源文件。"
+                          + "文件夹选择、播放列表、队列、评分和播放历史都会保留。"
+                          + "下次扫描会重新登记，指纹要重算，十万首大约需要一分钟。"
+                    color: Theme.colorTextSecondary
+                    font.pixelSize: Theme.fontBodySmall
+                    wrapMode: Text.WordWrap
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.spacingSm
+
+                    Item { Layout.fillWidth: true }
+
+                    Button {
+                        text: "取消"
+                        flat: true
+                        implicitHeight: 30
+                        onClicked: clearOverlay.visible = false
+                    }
+
+                    Button {
+                        text: "清空"
+                        flat: true
+                        implicitHeight: 30
+                        Material.foreground: Theme.colorErrorText
+                        onClicked: {
+                            clearOverlay.visible = false
+                            const removed = library.clearLibrary()
+                            page.lastScanSummary = removed >= 0
+                                ? "已清空曲库，删除了 " + removed + " 首曲目"
+                                : ""
+                        }
+                    }
+                }
             }
         }
     }

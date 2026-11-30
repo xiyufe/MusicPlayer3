@@ -24,6 +24,7 @@ set(MP3_CORE_SOURCES
     src/library_folders.cpp
     src/library_scanner.cpp
     src/settings.cpp
+    src/play_stats.cpp
     src/backend/ffmpeg/ffmpeg_decoder.cpp
     src/backend/taglib/taglib_metadata.cpp
     src/player.cpp

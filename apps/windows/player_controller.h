@@ -21,12 +21,15 @@
 #include <QUrl>
 #include <QVariantList>
 
+#include <chrono>
 #include <memory>
 
 #include "mp3/metadata.h"
 #include "mp3/play_queue.h"
 #include "mp3/play_queue_store.h"
+#include "mp3/play_stats.h"
 #include "mp3/player.h"
+#include "mp3/settings.h"
 #include "queue_model.h"
 
 namespace mp3 {
@@ -154,6 +157,38 @@ public:
     /// play_queue would be a second source of truth for what is queued.
     Q_INVOKABLE QVariantList queueEntries(const QVariantList& rows) const;
 
+    // --- play history and listening statistics (docs/DATA_MODEL.md 2.15) -----
+    // Read-only views over the store this object already holds.  They live here
+    // rather than on a controller of their own because opening a second
+    // connection to the same file just to read rows buys nothing: the history is
+    // written here, so it can be read here.
+
+    /// One page of plays, newest first, as
+    /// `{rows: [{uid, title, artist, playedAt, playedText, durationText,
+    /// endReason, counted}], total: N}`.
+    ///
+    /// The total comes back inside the map rather than through an out-parameter:
+    /// QML cannot call a method that takes `int&`.
+    Q_INVOKABLE QVariantMap playHistory(int offset, int limit) const;
+    /// Plays per local calendar day in `[fromMs, toMs)`, as
+    /// `[{day, plays, playedText}]`.  Days come from the SQLite `local_day()`
+    /// function registered by the store, so a DST shift does not move plays to
+    /// the wrong date.
+    Q_INVOKABLE QVariantList playCalendar(qint64 fromMs, qint64 toMs) const;
+    /// `{playedText, playCount, songCount}` over the whole history.
+    Q_INVOKABLE QVariantMap playTotals() const;
+    /// Most-played works, as `[{statsKey, title, artist, playCount}]`.  Files with
+    /// no title tag are counted in the totals but never listed here.
+    Q_INVOKABLE QVariantList topPlayed(int limit) const;
+    /// Remove one play from this device's history.  Totals are untouched by
+    /// design: they were accumulated at write time, and the statistics page is
+    /// not the place to make numbers go down.
+    Q_INVOKABLE bool deleteHistoryEntry(const QString& uid);
+    /// Hide one work from the statistics page.  The counts stay in the database;
+    /// a later play after the hide brings the work back with only the plays that
+    /// happened after it.
+    Q_INVOKABLE bool hideFromStats(const QString& statsKey);
+
 signals:
     void stateChanged();
     void fileChanged();
@@ -164,6 +199,9 @@ signals:
     void volumeChanged();
     void playModeChanged();
     void queueChanged();
+    /// A play record was written (or the history was pruned).  The history and
+    /// statistics pages listen to this instead of polling the database.
+    void playHistoryChanged();
 
 private slots:
     void poll();
@@ -196,6 +234,14 @@ private:
     void saveSettings() const;
     void loadSettings();
 
+    /// Begin recording the play that just started, from the queue entry behind
+    /// `index`.  An entry with no library row has no fingerprint, and a play that
+    /// cannot be keyed cannot be counted, so such a session is not started at all.
+    void startPlaySession(const mp3::QueueEntry& entry);
+    /// Write out the play in progress, if any, and stop counting.  Called when a
+    /// track ends, the user moves on, or the player closes.
+    void finishPlaySession(mp3::PlayEndReason reason);
+
     mp3::Player player_;
     mp3::PlayQueue queue_;
     mp3::PlayQueueStore queue_store_;
@@ -223,6 +269,29 @@ private:
     /// True between "a track started" and "we handled its end", so the end of a
     /// track is auto-advanced exactly once rather than on every poll tick.
     bool awaiting_advance_ = false;
+
+    /// Play history (docs/DATA_MODEL.md 2.10, 2.15), on the same database file as
+    /// the queue.  The settings store is opened first because it is the only
+    /// thing that mints `meta.device_id`, and a play record needs one.
+    ///
+    /// Neither is required for playback: if the file cannot be opened the queue
+    /// still works and only the history is missing, so failures here are not
+    /// reported to the user.
+    std::unique_ptr<mp3::SettingsStore> settings_store_;
+    std::unique_ptr<mp3::PlayStatsStore> play_stats_;
+
+    /// The play in progress.  `played_ms` is accumulated from wall clock while
+    /// the player reports playing, not from the playhead: seeking forward does
+    /// not mean the user listened to the skipped part.
+    bool session_active_ = false;
+    std::int64_t session_started_at_ms_ = 0;
+    std::int64_t session_played_ms_ = 0;
+    std::int64_t session_duration_ms_ = 0;
+    std::string session_fingerprint_;
+    std::string session_work_key_;
+    std::string session_title_;
+    std::string session_artist_;
+    std::chrono::steady_clock::time_point session_last_tick_{};
 };
 
 }  // namespace mp3

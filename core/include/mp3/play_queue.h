@@ -81,6 +81,16 @@ struct QueueEntry {
     std::string artist;
     std::string album;
     std::int64_t duration_ms = 0;
+
+    /// Content fingerprint and statistics aggregation key, filled from the
+    /// library alongside the display fields and stored nowhere.
+    ///
+    /// The player needs them to write a play record, and reading them from the
+    /// entry it is already holding beats opening a second library connection
+    /// just to ask "what did I just play".  Empty when there is no library row,
+    /// which is also when a play cannot be recorded at all.
+    std::string fingerprint;
+    std::string work_key;
 };
 
 class MP3_API PlayQueue {

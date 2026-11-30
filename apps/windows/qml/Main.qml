@@ -193,45 +193,14 @@ Window {
                 onCloseRequested: window.currentPage = 0
             }
 
-            // 3, 4: not built yet.  Saying so beats an empty page that looks
-            // like a failed query.
-            Item {
-                ColumnLayout {
-                    anchors.centerIn: parent
-                    spacing: Theme.spacingSm
-                    Label {
-                        Layout.alignment: Qt.AlignHCenter
-                        text: "最近播放"
-                        color: Theme.colorTextHeading
-                        font.pixelSize: Theme.fontSubtitle
-                    }
-                    Label {
-                        Layout.alignment: Qt.AlignHCenter
-                        text: "尚未实现（v0.4）"
-                        color: Theme.colorTextTertiary
-                        font.pixelSize: Theme.fontBodySmall
-                    }
-                }
-            }
+            // 3: recent plays.  Two views over the same table: a list of what
+            // was played and a calendar of when.  Both are cheap enough to
+            // rebuild on show, so neither caches across visits.
+            RecentPlays {}
 
-            Item {
-                ColumnLayout {
-                    anchors.centerIn: parent
-                    spacing: Theme.spacingSm
-                    Label {
-                        Layout.alignment: Qt.AlignHCenter
-                        text: "统计"
-                        color: Theme.colorTextHeading
-                        font.pixelSize: Theme.fontSubtitle
-                    }
-                    Label {
-                        Layout.alignment: Qt.AlignHCenter
-                        text: "尚未实现（v0.4）"
-                        color: Theme.colorTextTertiary
-                        font.pixelSize: Theme.fontBodySmall
-                    }
-                }
-            }
+            // 4: statistics.  Totals come from v_stats, which sums the per-device
+            // rows; "played" was decided when each play was written, not here.
+            StatsPage {}
         }
 
         // Errors live in a banner, not a toast: a toast disappears after three

@@ -340,6 +340,8 @@ Status PlayQueueStore::load(std::vector<QueueEntry>& out,
                 entry.artist = std::move(info.artist);
                 entry.album = std::move(info.album);
                 entry.duration_ms = info.duration_ms;
+                entry.fingerprint = std::move(info.fingerprint);
+                entry.work_key = std::move(info.work_key);
             }
         }
     }
@@ -373,6 +375,8 @@ Status PlayQueueStore::describe(QueueEntry& entry)
         entry.artist.clear();
         entry.album.clear();
         entry.duration_ms = 0;
+        entry.fingerprint.clear();
+        entry.work_key.clear();
         return Status::success();
     }
 
@@ -385,6 +389,8 @@ Status PlayQueueStore::describe(QueueEntry& entry)
     entry.artist = std::move(info.artist);
     entry.album = std::move(info.album);
     entry.duration_ms = info.duration_ms;
+    entry.fingerprint = std::move(info.fingerprint);
+    entry.work_key = std::move(info.work_key);
     return Status::success();
 }
 

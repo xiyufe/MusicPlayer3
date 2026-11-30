@@ -16,6 +16,7 @@
 #include "library_controller.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QMetaObject>
 #include <QUrl>
@@ -37,6 +38,7 @@ namespace {
 
 constexpr char kDatabaseName[] = "playlists.db";
 constexpr char kScanOnStartKey[] = "library.scan_on_start";
+constexpr char kDeleteFilesKey[] = "library.delete_files_on_removal";
 
 /// Directory names that must not be walked: they are enormous, they never hold
 /// user music, and expanding one by accident would hang the page.
@@ -531,6 +533,7 @@ struct LibraryController::Impl {
 
     double percent = 0.0;
     bool scan_on_start = false;
+    bool delete_files_on_removal = false;
     bool has_folders = false;
     int folder_count = 0;
 
@@ -632,11 +635,14 @@ void LibraryController::start()
         bool value = false;
         impl_->settings->get_bool(kScanOnStartKey, false, value);
         impl_->scan_on_start = value;
+        impl_->settings->get_bool(kDeleteFilesKey, false, value);
+        impl_->delete_files_on_removal = value;
     }
 
     reload();
     emit scanningChanged();
     emit scanOnStartChanged();
+    emit deleteFilesOnRemovalChanged();
 
     // The reading side gets its own connection.  Opening it after the folder
     // store keeps the "cannot write the folder list" error the one the page
@@ -668,6 +674,8 @@ double LibraryController::scanPercent() const { return impl_->percent; }
 QString LibraryController::scanStatus() const { return impl_->status; }
 
 bool LibraryController::scanOnStart() const { return impl_->scan_on_start; }
+
+bool LibraryController::deleteFilesOnRemoval() const { return impl_->delete_files_on_removal; }
 
 bool LibraryController::hasFolders() const { return impl_->has_folders; }
 
@@ -750,6 +758,20 @@ void LibraryController::setScanOnStart(bool value)
         }
     }
     emit scanOnStartChanged();
+}
+
+void LibraryController::setDeleteFilesOnRemoval(bool value)
+{
+    if (impl_->delete_files_on_removal == value) return;
+    impl_->delete_files_on_removal = value;
+    if (impl_->settings && impl_->settings->is_open()) {
+        const Status status =
+            impl_->settings->set_bool(kDeleteFilesKey, value, SettingScope::Shared);
+        if (!status.ok()) {
+            setLastError(tr("保存设置失败：%1").arg(QString::fromStdString(status.describe())));
+        }
+    }
+    emit deleteFilesOnRemovalChanged();
 }
 
 void LibraryController::clearError()
@@ -1173,11 +1195,14 @@ int LibraryController::deleteTracks(const QVariantList& rows)
 
     const std::vector<TrackInfo>& all = impl_->tracks.rows();
     std::vector<std::int64_t> ids;
+    std::vector<QString> files;
     ids.reserve(rows.size());
     for (const QVariant& value : rows) {
         const int index = value.toInt();
         if (index < 0 || index >= static_cast<int>(all.size())) continue;
-        ids.push_back(all[static_cast<std::size_t>(index)].id);
+        const TrackInfo& track = all[static_cast<std::size_t>(index)];
+        ids.push_back(track.id);
+        if (!track.path.empty()) files.push_back(QString::fromStdString(track.path));
     }
     if (ids.empty()) return 0;
 
@@ -1188,10 +1213,48 @@ int LibraryController::deleteTracks(const QVariantList& rows)
         return 0;
     }
 
-    // The rows are gone from the query, the playlist entries that pointed at
-    // them fell back to their ref_* snapshot (ON DELETE SET NULL), and the next
-    // scan will skip the files because the fingerprint is now recorded as
-    // deleted.  Re-query because the visible list just lost rows.
+    // The file goes only after the rows are gone, and only when the setting is
+    // on.  Doing it the other way round would delete the audio and then fail to
+    // update the database, which is the one order a user cannot recover from.
+    // A file that refuses to delete is reported but does not undo the removal:
+    // the row is already gone, and the next scan will find the file again --
+    // which is the honest outcome, and the same one as deleting from the library
+    // without this setting.
+    if (impl_->delete_files_on_removal) {
+        QStringList refused;
+        for (const QString& file : files) {
+            if (!QFile::exists(file)) continue;
+            if (!QFile::remove(file)) refused.append(file);
+        }
+        if (!refused.isEmpty()) {
+            setLastError(tr("以下文件无法删除，已从曲库移除但文件仍在：%1")
+                             .arg(refused.join(QStringLiteral("；"))));
+        }
+    }
+
+    // Re-query because the visible list just lost rows.  Playlist entries that
+    // pointed at them fell back to their ref_* snapshot (ON DELETE SET NULL).
+    refreshTracks();
+    return removed;
+}
+
+int LibraryController::clearLibrary()
+{
+    if (!impl_->library || !impl_->library->is_open()) return -1;
+
+    int removed = 0;
+    const Status status = impl_->library->clear_library(removed);
+    if (!status.ok()) {
+        setLastError(tr("清空曲库失败：%1").arg(QString::fromStdString(status.describe())));
+        return -1;
+    }
+
+    // Everything the page shows came from the tables that just went away, so
+    // reload rather than patch: the group list, the folder tree and the track
+    // list all have to be re-read anyway.
+    reload();
+    impl_->view_title = tr("全部曲目");
+    emit viewChanged();
     refreshTracks();
     return removed;
 }

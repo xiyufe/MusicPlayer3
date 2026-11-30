@@ -32,13 +32,13 @@
 | --- | --- | --- | --- | --- |
 | A 仓库骨架 | 6 | 0 | 0 | 6 |
 | B 播放内核 | 21 | 2 | 6 | 29 |
-| C 曲库 | 3 | 8 | 5 | 16 |
+| C 曲库 | 4 | 8 | 4 | 16 |
 | D 播放历史与统计 | 0 | 9 | 2 | 11 |
 | E 同步与备份 | 0 | 10 | 4 | 14 |
 | F 智能播放列表（推后到 v0.5+） | 0 | 5 | 3 | 8 |
 | G 歌词 | 0 | 5 | 1 | 6 |
-| H UI 与体验 | 10 | 2 | 8 | 20 |
-| **合计** | **38** | **41** | **31** | **110** |
+| H UI 与体验 | 11 | 2 | 8 | 21 |
+| **合计** | **40** | **41** | **30** | **111** |
 
 > **v0.1「最小可听」已经能跑了**（2026-11-26）：打开一个音频文件，Windows 上能听到声音，能暂停、能拖进度条 seek，全程零 underrun。技术栈是 g++ 16.2 + MSYS2 Qt 6.12 + FFmpeg 9.1 + miniaudio 0.11.26，`ctest` 九个测试套件全绿。
 >
@@ -503,13 +503,16 @@
 
   **落地情况（2026-11-29）：** Windows 端已随设置页做完，见 T-H19。`apps/windows/library_controller.h/.cpp` 提供 `LibraryFolderTreeModel`（懒加载 `QAbstractItemModel`，只列目录、展开时现读磁盘、`CheckStateRole` 显式翻译成 Qt 的三态——`FolderCheckState` 的 partial=2 与 Qt 的 partial=1 数值相反，不能强转）与 `LibraryController`（扫描在 `std::thread` 里跑、进度经 `QMetaObject::invokeMethod` 回主线程、`addFolder`/`removeFolder`/`setFolderChecked`/`startScan`/`cancelScan`/`setScanOnStart`）。Android 端仍待做。
 
-- [ ] **T-C16 设置项：清空曲库**
+- [x] **T-C16 设置项：清空曲库**
   用户定案：在「设置」增加一个「清空曲库」，小字描述「删除已登记到曲库的所有条目，不删除源文件」。
   1. **删除范围**：`tracks` / `track_files` / `artists` / `albums` / `track_artists` / `tracks_search` 六张表全部行。`ON DELETE CASCADE` 会带走 `track_artists` 与 `tracks_search`；`artists`/`albums` 没有子表引用它们（`tracks` 上是 `SET NULL`），要单独 `DELETE`。
   2. **保留**：`library_folders`（目录与勾选状态）、播放列表与队列（条目的 `track_id` 被 `ON DELETE SET NULL` 置空，退回 `ref_*` 兜底显示，能看不能播）、播放历史与统计（它们是独立表，按 `fingerprint`/`stats_key` 存，不依赖曲库）。
   3. **必须二次确认**，说明「下次扫描会重新登记，指纹要重算」——10 万首约 50 秒。
   4. 清空后 `VACUUM` 一次，把文件缩小（曲库 10 万首的行体积不小）。
   5. 执行完回到设置页，不需要重启。
+
+  **落地情况（2026-11-30）：** Windows 端已完成。`LibraryStore::clear_library(int& removed)` 在 `BEGIN IMMEDIATE` 里依次 `DELETE FROM tracks` / `albums` / `artists`，提交后**事务外**跑 `VACUUM`（VACUUM 不能在事务内；失败不上报——库已经空了，只是文件还胖）。`LibraryController::clearLibrary()` 成功后 `reload()` 并重查曲目表。设置页「清空曲库」行去掉 TODO 标记，按钮走手写遮罩二次确认（正文写明「会删除 N 首、不删源文件、文件夹/播放列表/队列/评分/播放历史都保留、下次扫描会重新登记、十万首约一分钟」）。
+  **实测踩到一个真 bug**：`DELETE FROM tracks` 有外键级联，SQLite 需要语句日志，而语句日志默认写到 `%TEMP%`；本机 `%TEMP%` 在沙箱里不可写 → `DELETE FROM albums` 这一步报 `IoError: unable to open database file`，而前面已经删掉 `tracks`，**留下半个空库**。修法是在 `kLibrarySchema` 开头加 `PRAGMA temp_store = MEMORY;`（语句日志进内存，这个规模的库只占几页）。这条对正式安装环境同样有价值：受限用户配置、只读 TEMP、磁盘满都会命中同一个失败。诊断方式：在每条 `exec_sql` 后打 `ok()`/`message()`，立刻定位到是第几条语句失败。
 
 ---
 
@@ -1124,6 +1127,16 @@
   新增验收脚本 `rclick.ps1`（右键）、`drag.ps1`（拖动，必须发移动事件流不是瞬移）、`crop.ps1`、`findband.ps1`、`wheel.ps1`（滚轮）。量分隔条坐标的办法：临时把 7 px 热区涂成 `#FF0000` 截图扫像素，验证完改回。
   总览 37/41/31 → **38/41/31**（新增 T-H21，共 110 条）。
 
+- [x] **T-H22 播放统计落地：写入、最近播放、统计页**（2026-11-30）
+  把 §D 的播放统计设计（T-D03 冻结阈值 / T-D04 实际时长 / T-D08 两视图与手动删除 / T-D10 `local_day()` / T-D11 `play_stats`）从文档变成代码。
+  **core**：`core/src/library_schema.h` 新增 `play_history`（15 列 + 四个索引）、`play_stats`（主键 `(stats_key, device_id)`）、`stats_hidden`、视图 `v_stats`；新建 `core/include/mp3/play_stats.h` + `core/src/play_stats.cpp`（`PlayStatsStore`：`record_play` / `load_history` / `load_calendar` / `totals` / `top_played` / `hide_from_stats` / `delete_history_entry`），并在连接上注册 `local_day(ms)` 自定义函数（`current_zone()` 真实换算，`SQLITE_DETERMINISTIC`）。11 个测试函数（`core/tests/play_stats_test.cpp`）。
+  **App**：`PlayerController` 持有 `SettingsStore` + `PlayStatsStore`（同一个 `playlists.db`；settings 必须先开，因为 `device_id` 由它铸），在 `playQueueIndex` / `poll` 播完 / `togglePlayPause` 暂停 / `clearQueue` / `removeQueueEntry(s)` / 析构六处维护播放会话；`played_ms` 用**墙钟**累计而不是播放头（拖过副歌不等于听过，往回拖也不该扣掉已经花掉的时间）；暂停时只停表不结束会话（接个电话回来还是同一次收听）；`< 1 秒`不记（翻文件夹找歌会留下一串亚秒级噪音）。`QueueEntry` 增加 `fingerprint` / `work_key` 由 `describe()`/`load()` 从库行填充——播放器手上已有这个 entry，为问「我刚放了什么」再开第二个库连接买不到东西。
+  **UI**：新增 `apps/windows/qml/RecentPlays.qml`（列表 / 日历两个视图，列表分页 50、右键删除单条，日历按月铺格、按次数四档着色、可翻月）与 `StatsPage.qml`（三项总量 + 「听得最多的曲目」榜单，右键隐藏），替换 `Main.qml` 里 `currentPage` 3/4 的「尚未实现（v0.4）」占位。
+  **两个 QML 硬限制（踩过）**：①`Q_INVOKABLE` **不能有 `int&` 出参**——编译通过，运行时 `Unknown method parameter type: int&`；改成返回 `QVariantMap{rows,total}`。②`property var top` 报 `Cannot override FINAL property`——`Item` 已有 final 的 `top` 锚点属性，改名 `topEntries`。
+  **`v_stats` 里不加 `HAVING SUM(play_count) > 0`**：那会把「只被跳过、从没听满」的作品从总量里也删掉，而它们确实贡献了收听时长。0 次不进榜单是**榜单查询**的规则（`AND v.play_count > 0`），不是视图的规则。另外 `v_stats` 前加 `DROP VIEW IF EXISTS`，否则已建过视图的库里 `CREATE VIEW IF NOT EXISTS` 会一直沿用旧定义。
+  **验证**：`play_history` 实测写入 1 行（`played_ms=33251`，与 33 秒实际播放吻合；`counted=0` 正确，因为 33 秒 < 50% × 4:37）；最近播放列表与日历两视图、统计页三项总量均已截图确认。
+  总览 38/41/31 → **39/41/31**（新增 T-H22，共 111 条）。
+
 ---
 
 ## I. 明确不做
@@ -1231,3 +1244,4 @@
 | 2026-11-30 | **设置页内存/字体与文件头判定三件事**（无新条目）：①**字体**：主窗口 QML 从不设 `font.family`，实际用 Qt 默认族 `Microsoft YaHei UI`；设置页却显式引 `Theme.fontFamilyBody`（= `Segoe UI`）13 处，两页字体不同。删掉这 13 处显式声明，截图 `font_main.png`/`font_settings.png` 确认一致。**教训**：`Theme.qml` 里定义 `fontFamilyBody: "Segoe UI"` 时我曾说它与默认一致、零视觉变化，实际默认族是 `Microsoft YaHei UI`。②**内存**：打开设置页常驻 +18~19 MB（working set 94.6→116.1，句柄 805→808），反复开关不再增长，不是泄漏。逐项排除了 Dialogs/TreeView 模块、字形图集、新增 DLL、elevation 层、字体回退，以及"切 OpenGL"（基线反高 86 MB）。主因是外壳固定 5.2 MB（含 `FolderDialog` 2.9 MB）+ 标签内容约 13 MB（第一个 `ComboBox` 一次性 +12 MB / +96 handles）。已把 7 个标签页改成 `Loader` 惰性建页，常驻从 +60 MB 压到 +18~19 MB，到此为止，记入 KNOWN_ISSUES 第 3 条。③**文件头判定**：新增 `is_file_supported(path)`，读前 16 字节按容器签名分派、签名不可判才回退扩展名；扫描器 Pass 1 改用它，并把未勾选子树判断挪到判文件之前。实测 0.042 ms/文件（3000 文件三测），10 万文件约多 4 秒。`smoke_test` 新增 16 个夹具、`library_scanner_test` 新增 1 组。**踩坑**：测试夹具不能用带 `\x00` 的 C 字面量拼字节——`\x00A` 会被贪婪解析成 0x0A，且 `const char* + std::string` 在首个 NUL 处截断，改用 `std::string(4, '\x00')` 与 `bytes({...})` lambda。总览不变（仍 36/41/31，共 108 条） |
 | 2026-11-30 | **主界面重排：左栏分类导航 + 曲目表 + 星级列**（新增 T-H20）：按你给的草图把主界面从「大幅封面 + 底部播放条」改成「左栏导航 + 右栏曲目表」。新增 `apps/windows/qml/LibraryNav.qml`（232 px，三段：九个分类 → 四个页面 → 设置，中部按分类换成对应分组列表）与 `TrackTable.qml`（手写表格，七列：标题/艺术家/专辑/年份/星级/格式/时长；不用 `TableView`，因为它要带整套模型 API 且每格一个 delegate，而行高 26 px 的本表每行一个 `Row` 就够，420 px 高的窗口仍能显示十几行）。`Main.qml` 整体重写，删掉旧的 `sidebarVisible`/`sidebarPage`/`artworkArea`/`ToolBar`；窗口改 1080×640、最小 720×420。**列宽改成单一来源**：`columns` 数组 + `columnWidth(index)`，表头与每行都调它——此前行 delegate 自己写死合计 1.07 的系数而表头用 1.00，差 7% 导致表头与行永远错位、最后一列被挤出窗口（靠截图发现）。**窄窗口降列**：先给四个必备列留 `min`，剩余空间按比例分，不够时按 `drop` 顺序放弃 格式 → 年份 → 星级，724×500 实测格式列消失而时长完整。**评星级**：实心=已得分、空心=未得（五颗实心灰星会被读成「五星」），点第 N 颗给 N 星、点当前值清零；0–5 存 `track_ratings`，键是 `fingerprint` 故文件移动或库重建后评分不丢，已实测落库 rating=5 → 再点归 0。**QML 两个坑**：内层 `Repeater { model: 5 }` 会遮蔽轨道模型的 `model`（行 delegate 需 `readonly property int rowRating: model.trackRating`）；`z` 只在同一父级内排序，星级命中的 `MouseArea` 必须是整行 `MouseArea` 的同级兄弟且声明在其之后，否则永远收不到点击。同一轮修掉 `PlaylistPanel.qml` 启动时 8 条 `Cannot read property ... of null`（根节点加 5 个空安全镜像属性，方法调用不守卫）。`docs/UI.md` 从只有草图重写为「草图 + 实现说明」。12 个测试全绿。总览 36/41/31 → 37/41/31（新增 T-H20，共 109 条） |
 | 2026-11-30 | **曲目表与左栏十项交互改造**（新增 T-H21）：①滚轮分页改为「接近末尾即加载」+ 五个触发入口，并用 `Qt.callLater` 躲开模型插入通知内的重入（原 `!moving && atYEnd` 在滚轮下永不成立，于是只有拖滚动条能加载）；②列头 7 px 热区拖动改宽、双击复位、右键勾选显隐列，宽度按列名 key 存 `widthOverrides`，拖动用窗口坐标避免热区自身 x 的自反馈；③文件夹树去掉复选框改为未勾选灰显 + 单击浏览（勾选只在「设置→曲库」回答一次，否则会出现两个写 `library_folders` 的地方，且浏览会被误改配置）；④新增 `GroupTree.qml`（`kind` 0/1/2）把艺术家/专辑/艺术家专辑改到右栏层次展开，靠 `GroupKind::ArtistAlbum` 的「专辑,演奏艺术家」对免掉二次查询；⑤左栏播放列表项用 `verticalLayoutDirection: BottomToTop` 挂在「播放列表」行上方、无列表时高度为 0；⑥左栏全部单击；⑦删掉曲目表工具栏的随机/顺序与循环（`NowPlayingBar` 已有）；⑨设置页加「可从磁盘中删除」TODO 行；⑩删左栏「搜索」（搜索框留在工具栏，Ctrl+F 可聚焦，搜索是叠加在当前分类上的谓词）。⑧曲目表右键菜单五项 + 多选模式 + 手写遮罩删除确认框，队列右键菜单删「播放」、去重「添加到播放列表」、加「多选」。**「两个添加到播放列表」的真因**是 Material 把带 `title` 的子 `Menu` 渲染成菜单项而外面又套了同名 `MenuItem`。**core 地基**：`LibraryStore::delete_tracks()` 就是对 `tracks` 的一次普通 `DELETE`，**没有墓碑**（曲库不同步，没有另一端需要被通知）；级联删 `track_files`/`track_artists`/`tracks_search`，播放列表条目靠 `ON DELETE SET NULL` 保留并退回 `ref_*`。后果是诚实的：文件还在磁盘，下次扫描会重新登记，所以从曲库删除是视图级动作。**两个踩坑**：Material `Dialog` 的 `implicitHeight` 与换行 `Text` 的宽度互喂成绑定循环（改手写遮罩）；`checkable` 的 `MenuItem` 会在 `onTriggered` 之前翻转 `checked`，列显隐菜单因此点不动已勾选列（改为向表格问真相）。新增验收脚本 `rclick.ps1`/`drag.ps1`/`wheel.ps1`/`crop.ps1`/`findband.ps1`。总览 37/41/31 → 38/41/31（新增 T-H21，共 110 条） |
+| 2026-11-30 | **清空曲库与「可从磁盘中删除」落地**（T-C16 完成）：`LibraryStore::clear_library(int& removed)` 在一个事务里删 `tracks`/`albums`/`artists`，提交后事务外 `VACUUM`；`LibraryController::clearLibrary()` 成功后 `reload()` + 重查曲目表；设置页「清空曲库」去掉 TODO 标记并加手写遮罩二次确认（不用 Material `Dialog`，理由与曲目表删除框相同：`implicitHeight` 与换行 `Text` 宽度互喂成绑定循环）。**同时实现「可从磁盘中删除」**：新增 `library.delete_files_on_removal` 设置（`SettingScope::Shared`，默认关）、`Q_PROPERTY bool deleteFilesOnRemoval` 与 setter，`deleteTracks()` 在**数据库行删除成功之后**才删文件（反过来的顺序会把音频删掉却留下记录，是唯一无法恢复的顺序），删不掉的文件汇总报错但不回滚；曲目表删除确认框按该设置分叉文案与按钮文字（「音频文件会一并删除，无法撤销」/「音频文件不会被删除。下次扫描时，它还会被重新加回曲库」）。**实测踩到一个真 bug**：`DELETE FROM tracks` 触发外键级联需要语句日志，SQLite 默认把语句日志写 `%TEMP%`，本机沙箱里 `%TEMP%` 不可写 → 第二条 `DELETE` 报 `IoError: unable to open database file`，而 `tracks` 已经删掉，**留下半个空库**。修法是在 `kLibrarySchema` 开头加 `PRAGMA temp_store = MEMORY;`，语句日志进内存。诊断靠逐条 `exec_sql` 后打 `ok()`/`message()`。验证：清空后 `tracks`/`artists`/`albums` 全为 0，再「立即扫描」恢复 1482 首。总览 39/41/31 → 40/41/30（T-C16 从未开始移到已完成，共 111 条） |

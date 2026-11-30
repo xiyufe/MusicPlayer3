@@ -9,6 +9,7 @@
 #include "mp3/metadata.h"
 
 #include <QCollator>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QSettings>
@@ -17,6 +18,7 @@
 #include <QVariantMap>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <string>
@@ -43,6 +45,18 @@ constexpr char kKeyShuffle[] = "play/shuffle";
 
 // The queue shares the playlist database: one file to open, one to back up.
 constexpr char kQueueDatabaseName[] = "playlists.db";
+
+// How much of a track has to play before the attempt is worth a history row.
+// Skipping through a folder to find one song otherwise leaves a trail of
+// sub-second plays that are all evidence of nothing.  One second is short enough
+// that a genuinely short listen still lands, and the missed milliseconds do not
+// matter to a total measured in hours.
+constexpr std::int64_t kMinPlayedMsForHistory = 1000;
+
+// Percent of a track that counts as "listened to it" (docs/DATA_MODEL.md 2.10).
+// Frozen into each record at write time, so this default only affects new plays.
+constexpr std::int64_t kDefaultPlayCountThreshold = 50;
+constexpr char kKeyPlayCountThreshold[] = "library.play_count_threshold";
 
 /// Build a queue entry for `path`, taking its identity and tags from the library.
 ///
@@ -115,6 +129,29 @@ QStringList expand_urls(const QUrl& url)
     return {};
 }
 
+/// "3:07" for a duration.  Same shape as the track table's duration column so a
+/// history row and a library row of the same track read alike.
+QString formatClock(std::int64_t ms)
+{
+    const std::int64_t seconds = ms / 1000;
+    return QStringLiteral("%1:%2")
+        .arg(seconds / 60)
+        .arg(seconds % 60, 2, 10, QLatin1Char('0'));
+}
+
+/// Listening time in words, at the precision a person would say it.  A total of
+/// "2 小时 14 分钟" is useful; "2:14:03" invites arithmetic nobody asked for.
+QString formatPlayed(std::int64_t ms)
+{
+    const std::int64_t total_minutes = ms / 60000;
+    if (total_minutes < 1) return QStringLiteral("不到 1 分钟");
+    const std::int64_t hours = total_minutes / 60;
+    const std::int64_t minutes = total_minutes % 60;
+    if (hours == 0) return QStringLiteral("%1 分钟").arg(minutes);
+    if (minutes == 0) return QStringLiteral("%1 小时").arg(hours);
+    return QStringLiteral("%1 小时 %2 分钟").arg(hours).arg(minutes);
+}
+
 QStringList playable_siblings(const QString& local)
 {
     // "The folder this file lives in, scanned the same way a dropped folder is."
@@ -139,6 +176,22 @@ PlayerController::PlayerController(QObject* parent) : QObject(parent)
         loadQueueFromStore();
     }
 
+    // Play history lives on the same file.  Settings first: it is the only thing
+    // that mints meta.device_id, and a play record without a device id cannot be
+    // written.  Both are optional -- losing the history is not a reason to refuse
+    // to play music, so neither failure is surfaced.
+    if (!queue_db_path_.isEmpty()) {
+        const std::string db_path = queue_db_path_.toStdString();
+        auto settings = std::make_unique<SettingsStore>();
+        if (settings->open(db_path).ok()) {
+            auto stats = std::make_unique<PlayStatsStore>();
+            if (stats->open(db_path).ok()) {
+                play_stats_ = std::move(stats);
+            }
+            settings_store_ = std::move(settings);
+        }
+    }
+
     poll_timer_.setInterval(kPollIntervalMs);
     poll_timer_.setTimerType(Qt::CoarseTimer);
     connect(&poll_timer_, &QTimer::timeout, this, &PlayerController::poll);
@@ -148,6 +201,10 @@ PlayerController::PlayerController(QObject* parent) : QObject(parent)
 PlayerController::~PlayerController()
 {
     poll_timer_.stop();
+    // Closing the window is a stop, not a skip: the user did not decide to move
+    // on, the session just ended.  Written before the player closes so the last
+    // fraction of a second is still counted.
+    finishPlaySession(PlayEndReason::Stopped);
     player_.close();
 }
 
@@ -284,11 +341,190 @@ bool PlayerController::playWithQueue(const QStringList& paths, int index)
     return playQueueIndex(index);
 }
 
+QVariantMap PlayerController::playHistory(int offset, int limit) const
+{
+    QVariantList out;
+    int total = 0;
+    if (!play_stats_) {
+        QVariantMap empty;
+        empty.insert(QStringLiteral("rows"), out);
+        empty.insert(QStringLiteral("total"), 0);
+        return empty;
+    }
+
+    std::vector<PlayHistoryRow> rows;
+    const Status status = play_stats_->load_history(offset, limit, rows, total);
+    if (!status.ok()) total = 0;
+
+    out.reserve(static_cast<int>(rows.size()));
+    for (const PlayHistoryRow& row : rows) {
+        QVariantMap map;
+        map.insert(QStringLiteral("uid"), QString::fromStdString(row.uid));
+        map.insert(QStringLiteral("title"), QString::fromStdString(row.title));
+        map.insert(QStringLiteral("artist"), QString::fromStdString(row.artist));
+        map.insert(QStringLiteral("playedAt"), static_cast<qlonglong>(row.played_at_ms));
+        map.insert(QStringLiteral("playedText"), formatPlayed(row.played_ms));
+        map.insert(QStringLiteral("durationText"), formatClock(row.duration_ms));
+        map.insert(QStringLiteral("endReason"),
+                   QString::fromUtf8(to_string(row.end_reason).data(),
+                                     static_cast<int>(to_string(row.end_reason).size())));
+        map.insert(QStringLiteral("counted"), row.counted);
+        out.push_back(map);
+    }
+
+    QVariantMap page;
+    page.insert(QStringLiteral("rows"), out);
+    page.insert(QStringLiteral("total"), total);
+    return page;
+}
+
+QVariantList PlayerController::playCalendar(qint64 fromMs, qint64 toMs) const
+{
+    QVariantList out;
+    if (!play_stats_) return out;
+
+    std::vector<PlayCalendarDay> days;
+    if (!play_stats_->load_calendar(fromMs, toMs, days).ok()) return out;
+
+    out.reserve(static_cast<int>(days.size()));
+    for (const PlayCalendarDay& day : days) {
+        QVariantMap map;
+        map.insert(QStringLiteral("day"), static_cast<qlonglong>(day.day));
+        map.insert(QStringLiteral("plays"), day.plays);
+        map.insert(QStringLiteral("playedText"), formatPlayed(day.played_ms));
+        out.push_back(map);
+    }
+    return out;
+}
+
+QVariantMap PlayerController::playTotals() const
+{
+    QVariantMap map;
+    map.insert(QStringLiteral("playedText"), QStringLiteral("0 分钟"));
+    map.insert(QStringLiteral("playCount"), 0);
+    map.insert(QStringLiteral("songCount"), 0);
+    if (!play_stats_) return map;
+
+    PlayTotals totals;
+    if (!play_stats_->totals(totals).ok()) return map;
+
+    map.insert(QStringLiteral("playedText"), formatPlayed(totals.played_ms));
+    map.insert(QStringLiteral("playCount"), static_cast<qlonglong>(totals.play_count));
+    map.insert(QStringLiteral("songCount"), static_cast<qlonglong>(totals.song_count));
+    return map;
+}
+
+QVariantList PlayerController::topPlayed(int limit) const
+{
+    QVariantList out;
+    if (!play_stats_) return out;
+
+    std::vector<PlayTopEntry> entries;
+    if (!play_stats_->top_played(limit, entries).ok()) return out;
+
+    out.reserve(static_cast<int>(entries.size()));
+    for (const PlayTopEntry& entry : entries) {
+        QVariantMap map;
+        map.insert(QStringLiteral("statsKey"), QString::fromStdString(entry.stats_key));
+        map.insert(QStringLiteral("title"), QString::fromStdString(entry.title));
+        map.insert(QStringLiteral("artist"), QString::fromStdString(entry.artist));
+        map.insert(QStringLiteral("playCount"), static_cast<qlonglong>(entry.play_count));
+        out.push_back(map);
+    }
+    return out;
+}
+
+bool PlayerController::deleteHistoryEntry(const QString& uid)
+{
+    if (!play_stats_) return false;
+    if (!play_stats_->delete_history_entry(uid.toStdString()).ok()) return false;
+    emit playHistoryChanged();
+    return true;
+}
+
+bool PlayerController::hideFromStats(const QString& statsKey)
+{
+    if (!play_stats_) return false;
+    if (!play_stats_->hide_from_stats(statsKey.toStdString()).ok()) return false;
+    emit playHistoryChanged();
+    return true;
+}
+
+void PlayerController::startPlaySession(const QueueEntry& entry)
+{
+    session_active_ = false;
+    session_played_ms_ = 0;
+    session_duration_ms_ = entry.duration_ms;
+
+    if (!play_stats_) return;
+    if (entry.fingerprint.empty()) return;
+
+    session_active_ = true;
+    session_started_at_ms_ = QDateTime::currentMSecsSinceEpoch();
+    session_fingerprint_ = entry.fingerprint;
+    session_work_key_ = entry.work_key;
+    session_title_ = entry.title;
+    session_artist_ = entry.artist;
+    session_last_tick_ = std::chrono::steady_clock::now();
+}
+
+void PlayerController::finishPlaySession(PlayEndReason reason)
+{
+    if (!session_active_) return;
+
+    // Bank the time between the last poll tick and now before deciding anything.
+    // Without this the final fraction of a second of every track is lost, and a
+    // track stopped by hand would lose up to one poll interval of it.
+    const auto now = std::chrono::steady_clock::now();
+    if (player_.is_playing()) {
+        session_played_ms_ +=
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - session_last_tick_).count();
+    }
+    session_last_tick_ = now;
+    session_active_ = false;
+
+    if (!play_stats_) return;
+    if (session_played_ms_ < kMinPlayedMsForHistory) return;
+
+    PlayRecord record;
+    record.track_fingerprint = session_fingerprint_;
+    record.work_key = session_work_key_;
+    record.played_at_ms = session_started_at_ms_;
+    record.played_ms = session_played_ms_;
+    record.duration_ms = session_duration_ms_;
+    record.title = session_title_;
+    record.artist = session_artist_;
+    record.source = "queue";
+    record.end_reason = reason;
+
+    std::int64_t threshold = kDefaultPlayCountThreshold;
+    if (settings_store_) {
+        std::int64_t stored = kDefaultPlayCountThreshold;
+        if (settings_store_->get_int(kKeyPlayCountThreshold, kDefaultPlayCountThreshold, stored).ok()) {
+            threshold = stored;
+        }
+    }
+
+    RecordResult result;
+    const Status status = play_stats_->record_play(record, static_cast<int>(threshold), result);
+    if (!status.ok()) {
+        // Losing a history row must not break playback, and it is not something
+        // the user can act on, so it stays out of the error banner.
+        return;
+    }
+    emit playHistoryChanged();
+}
+
 bool PlayerController::playQueueIndex(int index)
 {
     if (index < 0 || index >= queueSize()) return false;
 
+    // Whatever was playing ends here.  A track that reached its end was already
+    // written as Completed by poll(), so this call is a no-op in that case.
+    finishPlaySession(PlayEndReason::Skipped);
+
     const QString local = QString::fromStdString(queue_.at(static_cast<std::size_t>(index)));
+    const QueueEntry entry = queue_.entry_at(static_cast<std::size_t>(index));
     queue_.set_current(index);
 
     player_.close();
@@ -335,6 +571,7 @@ bool PlayerController::playQueueIndex(int index)
         setError(QString::fromStdString(play_status.describe()));
     }
     awaiting_advance_ = true;
+    startPlaySession(entry);
     emit stateChanged();
     return true;
 }
@@ -443,6 +680,7 @@ void PlayerController::removeQueueEntry(int row)
         // Nothing is current any more, so nothing keeps playing: carrying on from
         // a row the user just deleted would be inventing an answer.  Closing the
         // player also makes the play button fall back to "start the queue over".
+        finishPlaySession(PlayEndReason::Stopped);
         player_.close();
         last_position_ = -1.0;
         last_duration_ = -1.0;
@@ -483,6 +721,7 @@ void PlayerController::removeQueueEntries(const QVariantList& rows)
         // Same reasoning as the single-row case: the entry that was playing is
         // gone, and continuing from a row that no longer exists would be
         // inventing an answer.
+        finishPlaySession(PlayEndReason::Stopped);
         player_.close();
         last_position_ = -1.0;
         last_duration_ = -1.0;
@@ -496,6 +735,7 @@ void PlayerController::removeQueueEntries(const QVariantList& rows)
 
 void PlayerController::clearQueue()
 {
+    finishPlaySession(PlayEndReason::Stopped);
     player_.close();
     queue_.clear();
     last_position_ = -1.0;
@@ -557,6 +797,14 @@ void PlayerController::togglePlayPause()
         // A deliberate pause is not "the track ended": arm nothing, so resuming
         // near the end does not get auto-advanced on the next tick.
         awaiting_advance_ = false;
+        // Bank the time listened so far and stop the clock.  The session stays
+        // open: pausing for a phone call and coming back is one listen, not two.
+        if (session_active_) {
+            const auto tick = std::chrono::steady_clock::now();
+            session_played_ms_ +=
+                std::chrono::duration_cast<std::chrono::milliseconds>(tick - session_last_tick_).count();
+            session_last_tick_ = tick;
+        }
     } else {
         const Status status = player_.play();
         if (!status.ok()) {
@@ -660,12 +908,27 @@ void PlayerController::poll()
         const bool ended = if_duration > 0.0 && if_position >= if_duration - kEndOfTrackSlack;
         if (ended) {
             awaiting_advance_ = false;
+            // Written before the next track starts, so a track that ended is
+            // never recorded as a skip just because the queue had a successor.
+            finishPlaySession(PlayEndReason::Completed);
             const std::int64_t next = queue_.next(false);
             if (next >= 0) {
                 playQueueIndex(static_cast<int>(next));
                 return;
             }
         }
+    }
+
+    // Bank listening time.  Wall clock while the player reports playing, not the
+    // playhead: dragging the slider past a verse does not mean it was heard, and
+    // a seek backwards should not subtract time that was already spent listening.
+    if (session_active_) {
+        const auto tick = std::chrono::steady_clock::now();
+        if (now_playing) {
+            session_played_ms_ +=
+                std::chrono::duration_cast<std::chrono::milliseconds>(tick - session_last_tick_).count();
+        }
+        session_last_tick_ = tick;
     }
 
     const double position = player_.position_seconds();

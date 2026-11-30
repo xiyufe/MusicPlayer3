@@ -25,6 +25,13 @@ namespace mp3::detail {
 inline constexpr const char* kLibrarySchema = R"SQL(
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+-- Statement journals (needed by any DELETE whose foreign key actions can
+-- fail halfway) go to the temp directory by default.  On a machine where
+-- %TEMP% is not writable -- a locked-down profile, a sandbox, a full disk --
+-- that turns into "unable to open database file" on a plain DELETE.  Keeping
+-- them in memory costs a few pages for the size of transaction this app runs
+-- and removes the failure mode entirely.
+PRAGMA temp_store = MEMORY;
 
 CREATE TABLE IF NOT EXISTS artists (
     id         INTEGER PRIMARY KEY,
@@ -171,6 +178,107 @@ CREATE TABLE IF NOT EXISTS library_folders (
     checked  INTEGER NOT NULL,
     added_at INTEGER NOT NULL
 );
+
+-- Playback history (docs/DATA_MODEL.md 2.10).  Detail rows, one per play.
+--
+-- `track_fingerprint` rather than a track id: the library is not synced, so two
+-- devices have no shared track identity, but the fingerprint is a *function* of
+-- the audio bytes and both sides compute the same value.  `work_key` is the
+-- aggregation key and is frozen at write time for the same reason `counted` is.
+--
+-- The three snapshot columns exist because a merged record may name a file this
+-- machine does not have: joining on the fingerprint alone would drop the row.
+-- Statistics prefer the live track and fall back to the snapshot.
+--
+-- No `deleted_at`: playback history does not support cross-device deletion
+-- (a local DELETE simply does not travel), so a tombstone would be a row nobody
+-- reads.
+CREATE TABLE IF NOT EXISTS play_history (
+    id         INTEGER PRIMARY KEY,
+    uid        TEXT    NOT NULL UNIQUE,
+    track_fingerprint TEXT NOT NULL,
+    work_key   TEXT,
+    played_at  INTEGER NOT NULL,
+    played_ms  INTEGER NOT NULL,
+    end_reason TEXT    NOT NULL,
+    title_snapshot  TEXT,
+    artist_snapshot TEXT,
+    duration_ms     INTEGER,
+    device_id  TEXT    NOT NULL,
+    source     TEXT,
+    counted           INTEGER NOT NULL,
+    count_threshold   INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_history_time  ON play_history(played_at DESC);
+CREATE INDEX IF NOT EXISTS idx_history_track ON play_history(track_fingerprint, played_at DESC);
+CREATE INDEX IF NOT EXISTS idx_history_work  ON play_history(work_key, played_at DESC) WHERE work_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_history_sync  ON play_history(updated_at);
+
+-- Playback totals (docs/DATA_MODEL.md 2.15).  One row per (work, device), never
+-- a single shared counter: last-write-wins over one counter loses the other
+-- device's listens (5 on the PC + 3 on the phone would sync to 3, not 8).
+-- Keeping a row per device makes merging a plain union with no conflict rules.
+--
+-- `identified = 0` marks a file with no title tag: it still counts towards total
+-- time and total songs, but stays off the "most played" list, where a row called
+-- "01" would mean nothing.
+CREATE TABLE IF NOT EXISTS play_stats (
+    stats_key  TEXT    NOT NULL,
+    device_id  TEXT    NOT NULL,
+    identified INTEGER NOT NULL DEFAULT 1,
+    play_count      INTEGER NOT NULL DEFAULT 0,
+    total_played_ms INTEGER NOT NULL DEFAULT 0,
+    last_played_at  INTEGER,
+    title_snapshot  TEXT,
+    artist_snapshot TEXT,
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT    NOT NULL,
+    CHECK (identified IN (0, 1)),
+    PRIMARY KEY (stats_key, device_id)
+);
+
+-- Entries the user removed from the totals by hand (docs/DATA_MODEL.md 2.15).
+--
+-- Deleting the `play_stats` row is not enough: this machine only owns its own
+-- row, so the other device's listens would come back on the next sync.  The
+-- marker travels instead.  `restored_at` is required, not decoration: after
+-- removing 50 plays and then listening once, only rows newer than `restored_at`
+-- count, so the entry reads 1 rather than 51.
+CREATE TABLE IF NOT EXISTS stats_hidden (
+    stats_key   TEXT    PRIMARY KEY,
+    hidden_at   INTEGER NOT NULL,
+    restored_at INTEGER,
+    updated_at  INTEGER NOT NULL,
+    updated_by  TEXT    NOT NULL
+);
+
+-- The view the totals are read through, so a hidden entry disappears without
+-- touching the aggregation SQL.
+--
+-- Dropped first: `CREATE VIEW IF NOT EXISTS` would keep an older definition
+-- forever in a database that already has one, and a view holds no data, so
+-- replacing it costs nothing.
+DROP VIEW IF EXISTS v_stats;
+--
+-- Deliberately no `HAVING SUM(play_count) > 0`: that would drop works that were
+-- only ever skipped, and those still contributed listening time.  The "0 plays
+-- never appears in the ranking" rule belongs to the ranking query, not here --
+-- totals and the ranking answer different questions.
+CREATE VIEW IF NOT EXISTS v_stats AS
+SELECT s.stats_key,
+       s.identified,
+       SUM(s.play_count)      AS play_count,
+       SUM(s.total_played_ms) AS total_played_ms
+FROM play_stats s
+LEFT JOIN stats_hidden h ON h.stats_key = s.stats_key
+WHERE (h.stats_key IS NULL
+       OR (h.restored_at IS NOT NULL AND h.restored_at > h.hidden_at))
+  AND (h.stats_key IS NULL
+       OR h.restored_at IS NULL
+       OR s.updated_at >= h.restored_at)
+GROUP BY s.stats_key, s.identified;
 )SQL";
 
 }  // namespace mp3::detail
