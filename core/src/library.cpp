@@ -224,7 +224,7 @@ void append_filter(const TrackQuery& query, std::string& sql, std::vector<Bind>&
 ///
 /// Text columns sort by pinyin where the row has a reading and by the
 /// normalised text otherwise, which is the rule in docs/DATA_MODEL.md 3.2 and
-/// the one requirement docs/UI.md states outright.  Every caller appends
+/// the one requirement docs/WindowsUI.md states outright.  Every caller appends
 /// `, t.id` afterwards so a page boundary can never fall inside a tie.
 const char* sort_expression(TrackSort sort)
 {

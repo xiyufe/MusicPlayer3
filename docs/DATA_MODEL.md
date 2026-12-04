@@ -472,7 +472,7 @@ CREATE TABLE settings (
 `scope` 是必要的：**有些设置天生不该同步。**
 
 - `shared`：主题、语言、EQ 曲线、音量、播放模式、交叉淡化时长。
-- `device`：输出设备名、缓冲帧数、**输出模式三档（`audio.output_mode`）**、**动态取色开关（`ui.dynamic_color`）**、窗口位置尺寸、Android 上是否用 SAF（存储访问框架）、**音乐库目录的勾选状态（见 §2.8.1.1，实际存在独立表里，不是设置键）**。
+- `device`：输出设备名、缓冲帧数、**输出模式三档（`audio.output_mode`）**、**动态取色开关（`ui.dynamic_color`）**、窗口位置尺寸、**音乐库目录的勾选状态（见 §2.8.1.1，实际存在独立表里，不是设置键）**。Android 上「扫描方式」（MediaStore / 目录遍历）作为设置项**预留但暂无第二个实现**——目录遍历已经是唯一实现，见 §2.8.1.1 的路径归一化说明。
 
 把 `device` 的设置也同步，结果是 PC 的 "WASAPI 独占" 被推到手机上，手机找不到那个设备，播放直接哑掉。同理，音乐库目录是绝对路径，跨设备同步毫无意义且会让对端反复扫描一个不存在的目录。
 
@@ -493,7 +493,7 @@ CREATE TABLE settings (
 
 ```sql
 CREATE TABLE IF NOT EXISTS library_folders (
-    path     TEXT PRIMARY KEY,           -- 归一化后的绝对路径（Windows）/ SAF document id（Android）
+    path     TEXT PRIMARY KEY,           -- 归一化后的绝对路径（两端同一套规则：/storage/emulated/0/... 也是绝对路径）
     checked  INTEGER NOT NULL,           -- 1 = 显式勾选，0 = 显式取消
     added_at INTEGER NOT NULL
 );
@@ -526,7 +526,7 @@ CREATE TABLE IF NOT EXISTS library_folders (
 **路径归一化（两端的规则不同，不能共用一个字符串比较）：**
 
 - Windows：分隔符统一为 `/`、去掉尾部分隔符、**大小写不敏感**比较（`D:/Music` 与 `d:/music` 是同一个目录，NTFS 默认如此）。
-- Android：SAF 返回的是 `content://` URI，比较对象是**解码后的 document id**（`primary:Music` / `primary:Music/Rock`），不是 URI 字符串本身。不要拿 `content://...` 直接做前缀比较——不同授权方式下同一个目录的 URI 可能不同。
+- Android：**与 Windows 同一套规则**——`/storage/emulated/0/Music` 这类真实绝对路径，分隔符 `/`、去尾部、大小写敏感（ext4/F2FS 是大小写敏感的，不像 NTFS）。这是实测之后改的：应用进程在 `READ_MEDIA_AUDIO` 下可以直接 `opendir`/`stat` `/storage/emulated/0`，不需要 SAF 树、也不需要 `content://` document id（证据见 ARCHITECTURE §7）。SAF 仍用于"用户临时挑一个文件播放"，那条路径不进 `library_folders`。
 
 **添加重复路径就合并。** 用户再次添加已在树里的目录时，定位到那个节点并展开，不改动它的勾选状态。有了树之后不存在"两条并列的路径互为父子"这种情况：`D:/Music` 和 `D:/Music/Rock` 在树里是同一条链上的两个节点。
 
@@ -561,7 +561,7 @@ CREATE TABLE IF NOT EXISTS library_folders (
 
 **取消勾选一个目录 = 它下面的文件不在场。** 下次扫描枚举不到它们，`present` 保持 0，`tracks.has_local_file` 变 0，界面上是灰条，`tracks` 行不删。重新勾选再扫一次就恢复，指纹有缓存不用重算。这与"文件被移走"是同一套处理，不需要额外分支。
 
-**为什么不做文件系统监听。** Windows 的 `ReadDirectoryChangesW` 有一个目录一个句柄的成本，监听 8 万个目录会耗尽句柄或触发系统限制；Android 上通过 SAF 拿到的 `content://` 树根本不提供变更通知。两个平台都不可靠的事，做了反而会给人一种"它是实时的"的错觉。宁可让用户明确知道"扫描是手动的、可以随时点"。
+**为什么不做文件系统监听。** Windows 的 `ReadDirectoryChangesW` 有一个目录一个句柄的成本，监听 8 万个目录会耗尽句柄或触发系统限制；Android 上没有等价的、可靠的目录级变更通知（`FileObserver` 在外部存储上因 inotify 配额极容易 `ENOSPC` 而静默失效，`MediaStore` 的变化通知又依赖媒体扫描器主动更新——实测外部写入内容后 14 秒都不更新）。两个平台都不可靠的事，做了反而会给人一种"它是实时的"的错觉。宁可让用户明确知道"扫描是手动的、可以随时点"。
 
 **扫描过程中的进度要可中断。** 扫描在工作线程跑，播放不等待它；添加终止按钮，用户关软件或中途终止时，已经写入的行保留，下次扫描从"还没算指纹的那些"继续。
 
@@ -1236,6 +1236,23 @@ fingerprint = SHA-256( audio_len_bytes
 - **与标签无关**：重新打标签、补封面、回写响度信息，指纹都不变。
 - **快**：不用读完整个文件。实测 40 MB 文件全量 SHA-256 要 25.9 ms，头尾各 256 KiB 只要 0.5 ms，**快 49 倍**。1000 首从 25.9 秒降到 0.5 秒。
 - **碰撞概率可忽略**：文件大小 + 首尾各 256 KB 已足够区分同专辑内不同曲目。
+
+**为什么是 SHA-256 而不是 xxHash / CityHash。** 这两个更快，实测也确实快一个数量级（同一台 arm64 真机、8 MiB 热缓冲、`-O2`，自写实现）：
+
+| 算法 | 纯哈希吞吐 | 512 KiB 窗口（指纹实际读的量） |
+| --- | --- | --- |
+| SHA-256（纯标量，没用 CPU 的 `sha2` 指令） | 194.7 MB/s | 3.19 ms |
+| xxHash64 | 7875.4 MB/s | 0.09 ms |
+| CRC32（表法） | 334.3 MB/s | 1.40 ms |
+
+保留 SHA-256 的四条理由，按重要性排：
+
+1. **它只在第一次见到文件时算。** 之后的扫描靠 `track_files` 的 `(file_size, file_mtime, fp_verified_at)` 判据（§2.5），根本不读文件。1647 首全量重算 5.3 秒，一次性成本，不随使用增长。
+2. **它是曲库主键。** 换算法 = 全库指纹作废，`tracks`/`track_ratings`/`play_history`/`play_stats` 全部按指纹关联的行失去锚点，本节整套论证也要重写。省 5 秒不值得这个迁移。
+3. **碰撞后果不对称。** 非加密哈希的碰撞概率当然也极低，但一旦碰上，两首不同的歌会被合并成一条曲目——那是数据损坏，不是显示错误。2^-128 让这件事不需要讨论，而主键正需要"不需要讨论"。
+4. 自写 SHA-256 只有约 150 行、零依赖（见 DEPENDENCIES §3.1），"加密哈希更重"在这里不成立。
+
+> 如果将来扫十万首、首扫时间变成用户可感知的问题，正确的优化是**并行**（8 核 × 195 MB/s）或换用 CPU 的 `sha2` 指令（ARMv8 有，`/proc/cpuinfo` 实测本机支持），而不是换成一个碰撞后无法解释的算法。
 
 **局限（必须接受）：**
 

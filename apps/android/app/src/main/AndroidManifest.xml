@@ -28,6 +28,23 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!--
+        Library scanning reads the audio files the system already indexed.  The
+        permission is only for reading: MediaStore is the list, this is the key.
+
+        READ_MEDIA_AUDIO from Android 13; before that the same access came with
+        READ_EXTERNAL_STORAGE, hence the maxSdkVersion cap: asking for the old
+        name on a new system is a permission that no longer exists.
+
+        Scanning is the only thing that needs this.  Playback still goes through
+        the Storage Access Framework and its per-document grants, so a user who
+        never grants this can still play anything they pick.
+    -->
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

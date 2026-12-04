@@ -56,6 +56,46 @@ if(EXISTS ${MP3_UTF8PROC_DIR}/utf8proc.c)
     set(MP3_HAVE_UTF8PROC ON)
 endif()
 
+# SQLite -- the media library database.
+#
+# Windows takes it from pkg-config (see further down).  Android cannot: the NDK
+# has no SQLite, and the /system/lib64/libsqlite.so that exists on the device is
+# a private platform library outside the NDK's stable ABI -- linking it is
+# unsupported and breaks whenever an OS update moves something.  So the
+# amalgamation is vendored under third_party/ and compiled in for Android only.
+#
+# It is its own target for the same reason as utf8proc: it is C, and mp3_core
+# carries C++-only warning flags that GCC rejects on C translation units.
+set(MP3_SQLITE_DIR ${MP3_REPO_ROOT}/third_party/sqlite)
+if(ANDROID AND EXISTS ${MP3_SQLITE_DIR}/sqlite3.c)
+    add_library(mp3_sqlite STATIC ${MP3_SQLITE_DIR}/sqlite3.c)
+    target_include_directories(mp3_sqlite PUBLIC ${MP3_SQLITE_DIR})
+    # Feature set, measured at 831 KB of arm64 .so.  Most of what a "trimmed"
+    # SQLite build would omit is already absent here: FTS3/4/5, RTREE, JSON and
+    # GEOPOLY are opt-in via SQLITE_ENABLE_*, and none are enabled.  There is
+    # nothing to turn off for the schema this project uses -- tracks_search is a
+    # plain table, not an FTS5 index (docs/ARCHITECTURE.md section 8).
+    #
+    # SQLITE_OMIT_VIRTUALTABLE is deliberately not set even though nothing here
+    # creates a virtual table.  It implies SQLITE_OMIT_ALTERTABLE, which removes
+    # the ALTER TABLE implementation -- but the parser shipped in the
+    # amalgamation is pre-generated and still calls sqlite3AlterRenameTable()
+    # from its action table, so the link fails with a dozen undefined symbols.
+    # Omitting it properly means regenerating the parser, which is not worth
+    # 70 KB.  This was found the hard way: a probe linked with -shared, where
+    # undefined symbols are permitted by default, so it looked fine.
+    target_compile_definitions(mp3_sqlite PRIVATE
+        SQLITE_OMIT_LOAD_EXTENSION=1
+        SQLITE_THREADSAFE=1
+        SQLITE_DEFAULT_FOREIGN_KEYS=1
+        SQLITE_OMIT_EXPLAIN=1
+        SQLITE_OMIT_DESERIALIZE=1
+        SQLITE_OMIT_GET_TABLE=1)
+    # Third-party C: its warnings are not ours to fix.
+    target_compile_options(mp3_sqlite PRIVATE -w)
+    set(MP3_HAVE_VENDORED_SQLITE ON)
+endif()
+
 # miniaudio -- audio device I/O (WASAPI on Windows, AAudio/OpenSL on Android).
 #
 # Vendored as a single header under third_party/, so it is not "found", it is
@@ -268,7 +308,11 @@ if(PkgConfig_FOUND)
 endif()
 
 # SQLite -- media library.
-if(PkgConfig_FOUND)
+if(MP3_HAVE_VENDORED_SQLITE)
+    target_link_libraries(mp3_core PRIVATE mp3_sqlite)
+    target_compile_definitions(mp3_core PUBLIC MP3_HAVE_SQLITE3=1)
+    message(STATUS "MusicPlayer3: SQLite enabled (vendored amalgamation)")
+elseif(PkgConfig_FOUND)
     pkg_check_modules(SQLITE3 QUIET IMPORTED_TARGET sqlite3)
     if(SQLITE3_FOUND)
         target_link_libraries(mp3_core PRIVATE PkgConfig::SQLITE3)

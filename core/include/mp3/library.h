@@ -107,7 +107,7 @@ struct LibraryGroup {
 };
 
 /// Which browse list to build.  These are the left rail's entries in
-/// docs/UI.md, in the order they appear there.
+/// docs/WindowsUI.md, in the order they appear there.
 enum class GroupKind : std::int32_t {
     Artist = 0,
     Album = 1,
@@ -116,7 +116,7 @@ enum class GroupKind : std::int32_t {
     Year = 4,
 };
 
-/// How a track list is ordered.  docs/UI.md fixes the set; the *order* is
+/// How a track list is ordered.  docs/WindowsUI.md fixes the set; the *order* is
 /// pinyin for the text columns, which is why `tracks.pinyin_key` exists.
 enum class TrackSort : std::int32_t {
     Title = 0,

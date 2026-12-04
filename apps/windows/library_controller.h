@@ -323,14 +323,14 @@ public:
     /// Pass 0 for "the whole album".
     ///
     /// Ordered here rather than by `TrackSort`: the table's sort list is a UI
-    /// contract in docs/UI.md and "track number" is not one of its columns, but
+    /// contract in docs/WindowsUI.md and "track number" is not one of its columns, but
     /// an album expanded in a tree has to read 1, 2, 3.
     Q_INVOKABLE QVariantList albumTracks(qint64 albumId, qint64 artistId);
 
     /// Every track by one artist, in album then disc/track order, as
     /// `[{id, title, durationText, path, missing, no}]`.
     ///
-    /// The artist view has no album level (docs/UI.md): expanding an artist
+    /// The artist view has no album level (docs/WindowsUI.md): expanding an artist
     /// lists their songs, and the album name is a column on each row rather
     /// than a row of its own.
     Q_INVOKABLE QVariantList artistTracks(qint64 artistId);

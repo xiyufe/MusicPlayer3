@@ -84,16 +84,24 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
-            // The core is native code; leaving it unstripped in debug builds is
-            // what makes a native crash give a usable stack.
-            packaging {
-                jniLibs {
-                    keepDebugSymbols += "**/*.so"
-                }
+            // Native crash stack traces need symbols, but putting them in the
+            // APK costs 6.7 MB on this module (7.8 MB -> 1.2 MB stripped) and
+            // the `packaging.jniLibs.keepDebugSymbols` that used to do it was
+            // applied to every build type, not just this one.  AGP's own
+            // mechanism is a separate symbols zip, which is what a crash
+            // reporter consumes anyway.
+            ndk {
+                debugSymbolLevel = "FULL"
             }
         }
         release {
             isMinifyEnabled = false
+            // Symbols go to app-release-unsigned-symbols.zip, not into the
+            // APK.  See the note in the debug block: keeping them inline was
+            // 6.7 MB of the 20 MB budget (docs/DEPENDENCIES.md 6).
+            ndk {
+                debugSymbolLevel = "FULL"
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

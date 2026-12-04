@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <random>
 #include <string_view>
 #include <utility>
@@ -99,8 +100,41 @@ void local_day_func(sqlite3_context* ctx, int argc, sqlite3_value** argv)
 
 std::string_view to_string(PlayEndReason reason) noexcept { return end_reason_text(reason); }
 
+namespace {
+
+/// Days since 1970-01-01 for a civil date, by Howard Hinnant's algorithm.
+/// Written out rather than borrowed from <chrono> because the Android branch
+/// below has to convert a broken-down `struct tm`, and `year_month_day` is not
+/// the type that comes back from `localtime_r`.
+constexpr std::int64_t days_from_civil(int y, unsigned m, unsigned d) noexcept
+{
+    y -= m <= 2 ? 1 : 0;
+    const std::int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const auto yoe = static_cast<unsigned>(y - era * 400);              // [0, 399]
+    const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;  // [0, 365]
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;         // [0, 146096]
+    return era * 146097 + static_cast<std::int64_t>(doe) - 719468;
+}
+
+}  // namespace
+
 std::int64_t local_day_of(std::int64_t epoch_ms) noexcept
 {
+#if defined(__ANDROID__)
+    // Android's libc++ ships no C++20 time zone database: `current_zone()` does
+    // not exist, and there are no /usr/share/zoneinfo files to read either --
+    // tzdata lives in an APEX.  `localtime_r` is the supported route on this
+    // platform and is not a shortcut around the DST problem: bionic resolves it
+    // against the same device tzdata the system clock uses, so an instant just
+    // after a spring-forward still lands on the correct local day.
+    const auto seconds = static_cast<std::time_t>(epoch_ms / 1000);
+    std::tm broken{};
+    if (localtime_r(&seconds, &broken) == nullptr) {
+        return epoch_ms / 86400000;
+    }
+    return days_from_civil(broken.tm_year + 1900, static_cast<unsigned>(broken.tm_mon + 1),
+                           static_cast<unsigned>(broken.tm_mday));
+#else
     using namespace std::chrono;
     const auto instant = sys_time<milliseconds>{milliseconds{epoch_ms}};
     try {
@@ -116,6 +150,7 @@ std::int64_t local_day_of(std::int64_t epoch_ms) noexcept
         // that keeps working and is the same every launch.
     }
     return floor<days>(instant).time_since_epoch().count();
+#endif
 }
 
 struct PlayStatsStore::Impl {

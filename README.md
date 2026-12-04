@@ -103,6 +103,8 @@ third_party/ffmpeg-audio/win64/  自编译的音频专用 FFmpeg 9.1（4 个 DLL
 | [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) | 依赖取舍原则、许可证矩阵、体积预算 |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 版本计划 |
 | [docs/TODOLIST.md](docs/TODOLIST.md) | 全部功能清单与完成状态 |
+| [docs/WindowsUI.md](docs/WindowsUI.md) | Windows 端界面：布局、列宽、右键菜单、分组浏览、空状态 |
+| [docs/AndroidUI.md](docs/AndroidUI.md) | Android 端界面：四个入口、迷你播放器、播放页两种布局 |
 | [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) | 已复现但决定不绕过的平台/第三方问题 |
 | [docs/COLLABORATION.md](docs/COLLABORATION.md) | 协作规则、已犯错误的清单与做法 |
 

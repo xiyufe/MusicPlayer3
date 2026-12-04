@@ -43,11 +43,28 @@
 | **FFmpeg**（libavformat/libavcodec/libavutil/libswresample） | LGPL-2.1+（`--disable-gpl`） | 解码全部格式 | 唯一能覆盖从 MP3 到 DSD、APE、WavPack、DTS 的完整解码栈；libmpv 能做的它都能做，反过来不成立 | libmpv（GPL 主体、无交叉淡化、是"整机"不是零件）；dr_libs（格式太少，无 APE/DSD）；miniaudio 自带解码器（只够 WAV/FLAC/MP3 子集） |
 | **miniaudio** | 公有领域 或 MIT-0（二选一） | 音频设备封装 | 单头文件、零构建成本、后端覆盖 WASAPI（含独占）与 AAudio/OpenSL | PortAudio（老牌但构建麻烦、Android 支持弱）；自己写 WASAPI + AAudio（两套平台代码几百行，收益为零） |
 | **TagLib** | LGPL-2.1 或 MPL-2.0（双许可） | 读写元数据与封面 | 标签格式支持最全（ID3v1/v2、APE、Vorbis Comment、MP4、ASF），**且能写**——我们要做编辑标签 | 只用 FFmpeg 的 metadata（读可以，写不行，且它把标签当通用字典不是领域模型） |
-| **SQLite** | 公有领域 | 曲库 | 唯一合理选择：单文件、零运维、事务可靠、跨平台一致 | 自己写存储（自杀）；LMDB（无 SQL，统计查询要手写） |
+| **SQLite**（3.54.1；Windows 走 pkg-config，Android 用源码 vendor 进 `third_party/sqlite/`） | 公有领域 | 曲库 | 唯一合理选择：单文件、零运维、事务可靠、跨平台一致。**Android 必须 vendor**：NDK 28.2 的 sysroot 里没有 `sqlite3.h` 也没有 `libsqlite3`，而 `/system/lib64/libsqlite.so` 是平台私有库、不在 NDK 稳定 ABI 内，链接它等于赌下一个系统版本。vendor 的是官方 amalgamation（`sqlite3.c` + `sqlite3.h` 两个文件，9.6 MB 源码），编进 `libmp3jni.so` 后 arm64 只涨 **+0.75 MB**（20 MB 预算的 3.75%） | 自己写存储（自杀）；LMDB（无 SQL，统计查询要手写）；链系统 `/system/lib64/libsqlite.so`（私有 ABI，见左） |
 | **utf8proc**（2.12.0，源码 vendor 进 `third_party/utf8proc/`，静态编进 core） | MIT | NFC/NFKC 归一化、大小写折叠 | `name_norm`（DATA_MODEL §3.1）需要 NFKC + 全量 Unicode 大小写折叠。**Unicode 大小写映射表有两千多个条目且随 Unicode 版本变**——自己维护是纯负债 | 自写映射表（版本跟进是大坑）；ICU（正确但约 30 MB，见 §4） |
 | **uchardet** | MPL-1.1 / GPL-2.0+ / LGPL-2.1+（三选一，取 LGPL） | `.lrc` 编码探测 | `.lrc` 没有统一编码（DATA_MODEL §2.12），必须猜。它是 Mozilla 通用编码探测器的 C 移植，是这件事的既定答案 | 自己写 GB18030/Shift-JIS 判别（准确率会差很多）；ICU（体积）；iconv（只能转换，不能探测） |
 | **nlohmann/json** | MIT | 智能播放列表 `smart_query`、设置、同步载荷 | 头部单文件、API 自然、错误信息可读。我们解析的是几百字节的小 JSON，性能不是问题 | rapidjson（快但 API 啰嗦）；simdjson（为 GB/s 设计，我们不需要）；自写 JSON 解析器（解析器是最不该自己写的东西之一） |
 | **小体积 SHA-256** | 自写（FIPS 180-4，约 150 行） | 曲目指纹（DATA_MODEL §4） | 只需要一个函数，不需要整条密码学栈；写成 `core/src/sha256.cpp` 而不是引入库，是因为曲库必须能在**没有 FFmpeg**的构建里工作（`av_sha_*` 在 avutil 里，拉进来就是 25 MB） | OpenSSL（为一个哈希拖进 3 MB 与一堆历史包袱）；libsodium（同样太重）；用 avutil 的 `av_sha_*`（把曲库绑死在 FFmpeg 上） |
+
+**指纹为什么是 SHA-256 而不是 xxHash / CityHash。** 这两个是更快，实测也确实快一个数量级——同一台 arm64 真机、8 MiB 热缓冲、`-O2`：
+
+| 算法 | 纯哈希吞吐 | 512 KiB 窗口（指纹实际读的量） |
+| --- | --- | --- |
+| SHA-256（自写，纯标量，没用 CPU 的 `sha2` 指令） | 194.7 MB/s | 3.19 ms |
+| xxHash64（自写） | 7875.4 MB/s | 0.09 ms |
+| CRC32（表法） | 334.3 MB/s | 1.40 ms |
+
+结论仍然是保留 SHA-256，四条理由按重要性排：
+
+1. **它只在第一次见到文件时算。** 之后的扫描靠 `track_files` 的 `(file_size, file_mtime, fp_verified_at)` 判据（DATA_MODEL §2.5），根本不读文件。1647 首全量重算 5.3 秒，一次性成本，不随曲库使用增长。
+2. **它是曲库主键。** 换算法 = 全库指纹作废、`tracks`/`track_ratings`/`play_history`/`play_stats` 全部按指纹关联的行失去锚点，`docs/DATA_MODEL.md` §4 的整套论证也要重写。省 5 秒不值得这个迁移。
+3. **碰撞后果不对称。** 非加密哈希的碰撞概率当然也极低，但一旦碰上，两首不同的歌会被合并成一条曲目——这是数据损坏，不是显示错误。SHA-256 的 2^-128 让这件事不需要讨论，而曲库主键正需要"不需要讨论"的性质。
+4. 自写 SHA-256 只有约 150 行、不引入任何依赖（见上表那一行），所以"加密哈希更重"在这里不成立。
+
+> 这条决策有实测支撑，不是保守。如果将来曲库要扫十万首、且首扫时间变成用户可感知的问题，正确的优化是**并行**（8 核 × 195 MB/s）或换用 CPU 的 `sha2` 指令（ARMv8 有，`/proc/cpuinfo` 实测本机支持），而不是换成一个碰撞后无法解释的算法。
 
 > **FFmpeg 为什么不选"现成封装"：** Android 上一度最流行的 FFmpeg-kit 已于 2025-01-06 正式退役、二进制于 2025 年 4 月从公共仓库下架。这恰好证明**解码层不能依赖第三方封装**——封装会死，FFmpeg 本身不会。所以直接用自己的构建，只加一层薄薄的 C++ 包装。
 
@@ -104,6 +121,20 @@
 
 **结论：借鉴其 token 结构，不引入代码。** 落点为 `apps/windows/qml/Theme.qml`。
 
+### 3.5 图标：不引入图标库
+
+**规则：图标一律从 Material Symbols 取，用哪个 vendor 哪个，不引入图标库依赖。**
+
+三组候选都评估过：Material Symbols（Google，与 Material 3 同一套几何，Variable Font 版含全部 weight/fill 轴）、Lucide（社区，描边风格）、Phosphor（社区，六种 weight）。选择 Material Symbols 不是因为它最好看，而是因为**它是本项目设计语言的组成部分**：Windows 端用 Qt Material Dense、Android 端用 Material 3，图标换一套描边风格会让两端同时看起来像"套了个 Material 主题的别的 App"。
+
+不引入图标库依赖的理由：
+
+1. **Compose 的 `material-icons-core` 只有 46 个图标**（`AccountBox` … `Warning`），里面没有 pause、没有 album、没有 library。`material-icons-extended` 为这三个字形多几 MB——它是一整个 dex 包，不是按需裁剪的。
+2. **我们只需要个位数图标。** 现在手写了三个 `ImageVector`（播放/暂停/重播，`apps/android/app/src/main/java/com/musicplayer3/ui/Glyphs.kt`），每个就是一个 24dp 路径字符串。路径本身就是 Material Icons 的官方路径，不是自己画的。
+3. **图标库是长期负债。** 一个图标库的更新节奏和 Material 规范不同步，几年后会出现"一半图标是新几何、一半是旧几何"的状态，而 vendored 路径不会变。
+
+代价是加图标要手动做一次转换（SVG 路径 → `ImageVector.Builder` 或 Qt 的 `Image`/`IconImage`），这件事一个图标五分钟。**什么时候会重新评估：** 如果某天需要 20 个以上图标（比如做完整的文件类型图标集），手写就不划算了，那时按 §7 的流程重新评估，候选是 `material-symbols` 的 Android vector 包或 Compose 的 `material-icons-extended`。
+
 ## 4. 必须自己写的部分，以及为什么没有现成轮子
 
 | 自己写 | 为什么不能买/借 |
@@ -139,7 +170,7 @@
 
 | 目标 | 预算 | 现状 |
 | --- | --- | --- |
-| Android APK（发布签名） | ≤ 20 MB | **实测 19,139,082 B（18.3 MiB）**，arm64 单 ABI，含 FFmpeg 2.0 MB（见 §6.2）。Compose 的 dex 占 25.4 MB 未压缩、压缩后约 11 MB |
+| Android APK（发布签名） | ≤ 20 MB | **实测 15,788,169 B（15.1 MiB）**，arm64 单 ABI，含 FFmpeg 2.0 MB（§6.2）与 SQLite 0.75 MB。Compose 的 dex 占 25.4 MB 未压缩、压缩后约 11 MB。**曾经的 21.0 MB 是个配置 bug**：`packaging.jniLibs.keepDebugSymbols` 写在 `debug {}` 块里，但它是全局 packaging 选项，于是 release 也背了 6.64 MB 的 `.debug_*` 段（`libmp3jni.so` 7.85 MB vs strip 后 1.21 MB）。现在符号走 AGP 的 `ndk { debugSymbolLevel = "FULL" }`，单独产出 `native-debug-symbols.zip`（1.76 MB），不进 APK |
 | Android 装完占用 | ≤ 40 MB | — |
 | Windows 安装包 | ≤ 40 MB | Qt 动态链接 + 精简 FFmpeg 约 30 MB（FFmpeg 部分实测 2.07 MB） |
 | Windows 装完占用 | ≤ 90 MB | — |
@@ -296,6 +327,32 @@ sourceSets["main"].jniLibs.srcDir(
 
 **pkg-config 在 Android 上被显式关掉。** 交叉编译时机器上的 pkg-config 描述的是**构建机**：它会老老实实返回 MSYS2 的 include 目录，然后 NDK 的 clang 去解析 MSVC 的 `corecrt.h`，死在 `'__declspec' attributes are not enabled`。`core/CMakeLists.txt` 因此在 `if(ANDROID)` 分支里直接 `set(PkgConfig_FOUND FALSE)`——Android 的后端只来自 NDK sysroot 或 vendored 源码，绝不来自编译器旁边装的东西。
 
+**SQLite 在 Android 上 vendor 而不是链系统库。** NDK 28.2.13676358 的 sysroot 里既没有 `sqlite3.h` 也没有 `libsqlite3`（`find ... -iname "*sqlite*"` 只命中 NDK 自带 python3 的 `Lib/sqlite3` 目录），而设备上的 `/system/lib64/libsqlite.so` 是**平台私有库**——它不承诺跨系统版本稳定，链它等于赌下一次 Android 升级不会改符号。所以把官方 amalgamation 放进 `third_party/sqlite/`（`sqlite3.c` 9,582,521 B + `sqlite3.h` 695,729 B，版本 3.54.1，取自 `sqlite.org/download.html`）。
+
+`core/CMakeLists.txt` 里它编成一个**独立的静态库 target** `mp3_sqlite`，不是直接塞进 `mp3_core`：
+
+```cmake
+if(ANDROID AND EXISTS ${MP3_SQLITE_DIR}/sqlite3.c)
+    add_library(mp3_sqlite STATIC ${MP3_SQLITE_DIR}/sqlite3.c)
+    target_include_directories(mp3_sqlite PUBLIC ${MP3_SQLITE_DIR})
+    target_compile_definitions(mp3_sqlite PRIVATE
+        SQLITE_OMIT_LOAD_EXTENSION=1
+        SQLITE_THREADSAFE=1
+        SQLITE_DEFAULT_FOREIGN_KEYS=1
+        SQLITE_OMIT_EXPLAIN=1
+        SQLITE_OMIT_DESERIALIZE=1
+        SQLITE_OMIT_GET_TABLE=1)
+    target_compile_options(mp3_sqlite PRIVATE -w)
+    set(MP3_HAVE_VENDORED_SQLITE ON)
+endif()
+```
+
+独立 target 的理由和 utf8proc 一样：它是 C，而 `mp3_core` 带 `-Wold-style-cast` 等 C++ 专用警告，GCC 在 C 翻译单元上会拒绝。`-w` 是因为 `sqlite3.c` 在自己的编译开关下报 16 条未使用变量类警告，改不了也不该改。
+
+**`SQLITE_OMIT_VIRTUALTABLE` 不能用**，这是踩过的坑：`sqlite3.c:15514` 有 `SQLITE_OMIT_VIRTUALTABLE implies SQLITE_OMIT_ALTERTABLE`，砍掉 `sqlite3AlterRenameTable()` 等实现，但 amalgamation 里**预生成的 parser 动作表仍无条件调用它们**，链接期报一长串 `undefined symbol: sqlite3AlterRenameTable`。正确 omit 需要重新生成 parser，不值那 70 KB。另外 `SQLITE_OMIT_FTS3/4/5`、`SQLITE_OMIT_RTREE`、`SQLITE_OMIT_JSON` 等一串 `-D` 在 `sqlite3.c` 里 grep 计数全为 0——它们是 opt-in 功能（`SQLITE_ENABLE_*`），默认就不编译，写上去是空操作。
+
+**探针先量再信**：共享库默认允许未定义符号，`clang -shared` 链接的探针"看起来正常"但真静态链接会炸。所以体积与可行性都要用会报未定义符号的方式量。最终 arm64 静态链入 `.so` 实测 831,008 B。
+
 **Windows 端 Qt 用动态链接而不是静态链接：** 静态链接 Qt 需要自己构建整套 Qt（数小时），且会让 GPL 合规更绕（静态链入 GPL 的 Qt）。动态链接的代价是发布时是一棵 DLL 树而不是单个 exe，用安装包或 `windeployqt` + 压缩解决。
 
 ## 7. 引入新依赖的流程
@@ -325,7 +382,7 @@ sourceSets["main"].jniLibs.srcDir(
 | FFmpeg | Core | LGPL-2.1+ | vendored 音频专用构建：win64（Windows）、arm64-v8a（Android）；pkg-config 为备选 | **已引入**（`third_party/ffmpeg-audio/`） |
 | miniaudio | Core | PD / MIT-0 | vendor 单头文件 | 未引入 |
 | TagLib | Core | LGPL-2.1 | pkg-config | 未引入 |
-| SQLite | Core | PD | pkg-config / 系统 | 未引入（`MP3_HAVE_SQLITE3` 已预留） |
+| SQLite | Core | PD | Windows：pkg-config / 系统；Android：vendor amalgamation（`third_party/sqlite/`，3.54.1） | **已引入**（Windows 3.54.1 走 pkg-config；Android 源码 vendor，2026-12-04） |
 | utf8proc | Core | MIT | vendor 源码或 pkg-config | 未引入 |
 | uchardet | Core | LGPL-2.1+（**不取 MPL-1.1**） | vendor 源码 | 未引入 |
 | nlohmann/json | Core | MIT | vendor 单头文件 | 未引入 |

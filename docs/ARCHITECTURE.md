@@ -130,8 +130,8 @@ struct Status {
 | 缓冲大小 | 可低至 64 帧 | 通常 192–960 帧，由系统决定 |
 | 采样率切换 | 重开流，断点至多几十毫秒 | 同；但 `Shared` 模式下 AAudio 走系统混音，通常固定 48 kHz |
 | 后台播放 | 窗口关闭即退出（可配置） | `MediaSessionService` 前台服务 + 通知（T-B32） |
-| 文件访问 | 任意路径 | SAF（`content://` URI）或授权目录 |
-| 曲库扫描 | 直接 `stat()` 枚举目录 | 走 SAF 树枚举（`DocumentFile`），拿不到真实路径、拿不到 `stat` 时间戳 |
+| 文件访问 | 任意路径 | 读：`READ_MEDIA_AUDIO` 下 `/storage/emulated/0` 可直接 `opendir`/`stat`；写：不可（`EPERM`）。单个文件播放仍走 SAF 的 per-document 授权（`content://` → fd） |
+| 曲库扫描 | 直接 `stat()` 枚举目录 | **同样直接 `stat()` 枚举目录**，根是 `/storage/emulated/0/Music` 这类真实路径 |
 | 元数据来源 | 文件本身 | 文件本身；MediaStore 可作补充 |
 
 `AudioOutput` 接口将这些差异封装在两个实现后面；`Decoder` 在 Android 上需要通过文件描述符打开（`content://` URI 先由 App 层解析成 fd），这是它唯一需要平台适配的地方。
@@ -140,7 +140,48 @@ struct Status {
 
 播放层同样有一条平台分叉，而且它决定了整个 App 的骨架：**播放器不能住在界面里**。Windows 上这件事不明显（窗口就是进程的可视部分，关窗即退出是预期行为），Android 上则是硬约束——`ViewModel` 随 Activity 销毁，播放器住在里面意味着换 App、熄屏、划掉最近任务都会停播。所以 Android 端的播放器实际持有者是 `PlaybackService : MediaSessionService`，界面通过 `MediaController` 与它对话，`CorePlayer : SimpleBasePlayer` 把 Media3 的 play/pause/seek/位置转发给 `NativePlayer`。这带来三条必须遵守的推论：**① `getState()` 在主线程同步调用**，而引擎每个方法都排在它自己的单线程 executor 上，所以 `CorePlayer` 必须自己缓存状态，不能在里面阻塞等引擎；位置用 `PositionSupplier` 从锚点外推，否则进度只在状态失效时跳。**② 那个 50 ms ticker 不是性能优化而是引擎要求**——core 只有被 `poll()` 时才察觉「播放结束」，熄屏时同样得有人 poll，这就是前台服务保活的实质内容。**③ `availableCommands` 只能声明有 handler 的命令**，多写一个 Media3 就会派给默认空实现，界面以为成功而状态不变。
 
-扫描差异值得单独说一句：Windows 上 `track_files` 的增量判据（`size` + `mtime` + `fp_verified_at`，见 DATA_MODEL §2.5）在 Android 上**拿不到 mtime**，SAF 只给 `lastModified`（毫秒精度、可能为 0）。所以扫描器需要一个"平台能力"抽象：能力齐全时走增量，缺 mtime 时退化成"每次都读头尾算指纹"。这是实现细节，不影响数据模型——表结构两种平台共用，只是填充质量不同。
+扫描差异曾经被认为很大，实测之后很小——**两端跑同一份 `core/src/library_scanner.cpp`**。这条结论推翻过一版设计，值得把证据留下：
+
+**① 应用进程内可以直接 `stat()` 和 `opendir()`。** 在 vivo V2157A（Android 14）上用应用内探针实测（`u:r:untrusted_app:s0` 上下文，已 `pm grant READ_MEDIA_AUDIO`）：
+
+```text
+--- chinese
+dir=/storage/emulated/0/Music/Music/Chinese_etc
+stat(dir).rc=0 isdir=1 mtime=1788173578000
+opendir=OK
+files=923 dirs=0 stat_failures=0
+first_supported=/storage/emulated/0/Music/Music/Chinese_etc/BEYOND - 光辉岁月.mp3
+first_size=12216541  first_mtime=1772207557000
+--- music
+dir=/storage/emulated/0/Music
+stat(dir).rc=0 isdir=1 mtime=1796386942000
+opendir=OK
+files=1 dirs=7 stat_failures=0
+```
+
+`READ_MEDIA_AUDIO` 给的是**只读**（写探针报 `EPERM`），而这正好是扫描需要的全部。所以不需要 `DocumentFile`/SAF 树枚举，也不需要给 `register_file()` 加一条按 fd 注册的路径——`fs_util.cpp` 里的 `opendir`/`readdir`/`stat` 是纯 POSIX，NDK 下不用改一行。
+
+**② `mtime` 是真实的，而且增量判据原样可用。** `stat()` 返回的 `st_mtime` 与 MediaStore 的 `date_modified` 实测完全一致（同一文件都是 `1772207557` 秒），内容改写后两者同步更新。所以 Android 侧只是"根目录从哪来"不同，`track_files` 的 `(file_size, file_mtime, fp_verified_at)` 判据（DATA_MODEL §2.5）一个字不用改。
+
+**③ 曾经考虑过的 `GENERATION_MODIFIED` 方案被实测否决。** 原设想是用 `MediaStore.MediaColumns.GENERATION_MODIFIED` 配合 `MediaStore.getVersion()` 做增量判断，`DATE_MODIFIED` 作辅助。实测两条都不成立：
+
+| 操作 | `generation_modified` | `date_modified` | `_size` |
+| --- | --- | --- | --- |
+| 基线 | 2795279 | 1796390308 | 65536 |
+| 原地改写内容（长度不变） | 2795287（+8） | 1796390321 | 65536 |
+| **`touch` 只改 mtime（内容不变）** | **2795289（+2）** | 1796390325 | 65536 |
+| 追加内容 | 2795291 | 1796390329 | 73728 |
+| 重命名（内容不变） | 2795293 | 1796390329 | 73728 |
+
+第二行就是问题：**内容一个字节没变、只被 `touch` 过，`generation_modified` 也会变**——它跟踪的是 MediaStore 这一行的更新次数，不是文件内容。用它判"文件变了"会产生假阳性，代价是白算一次指纹。
+
+更致命的是另一条：**直接改写文件内容、不发任何广播，等 14 秒后 `generation_modified` 与 `date_modified` 都不变。** MediaStore 不会自动感知外部写入，它只在被广播或自己 API 写入时才更新行。用 MediaStore 做增量判据会**静默漏掉所有由其它程序写入的改动**——假阴性比假阳性严重得多，它是丢歌，不是多算一次哈希。
+
+对照之下 `stat()` 完全可靠：同一文件改写内容后 `mtime` 从 1796390458 → 1796390483，追加后 `size` 65536 → 73728，全部正确。
+
+**所以最终定案：两端都用 `stat()` 做增量判据，MediaStore 只用来做权限与"哪些目录算音乐"这类枚举辅助（如果将来需要），不做变化检测。** 这条结论必须由 C 层验证才算数——Kotlin 的 `File` 能读不代表 `core/src/fs_util.cpp` 的 `opendir`/`stat` 能读，上面那段 `stat_failures=0` 的输出来自直接调 POSIX 的 native 探针。
+
+> 一个容易误判的现象：`adb shell run-as com.musicplayer3` 去读 `/sdcard` 会报 `Permission denied`，看起来像"应用读不到"。这是假象——`run-as` 的 SELinux 上下文是 `u:r:runas_app:s0`，而应用进程是 `u:r:untrusted_app:s0`，前者没有 media 读取权限。验证应用内的文件访问必须用应用内探针（写文件再用 `run-as ... cat` 读结果），不能用 `run-as` 直接跑二进制。
 
 ## 8. 尚未决定的事项
 
