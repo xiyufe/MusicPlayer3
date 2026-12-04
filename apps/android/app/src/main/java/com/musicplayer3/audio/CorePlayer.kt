@@ -137,6 +137,35 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
         this.playWhenReady = playWhenReady
+
+        // Pressing play on a finished track means "play it again", and it has to
+        // be handled here rather than left to the engine: the file is at its end,
+        // so the engine has nothing left to emit and would just report EOF.  The
+        // desktop front end has the same rule (seek to zero, then play); this is
+        // that rule, and without it the play button is dead after every track.
+        if (playWhenReady && playbackState == Player.STATE_ENDED) {
+            playbackState = Player.STATE_READY
+            playerError = null
+            anchorPositionMs = 0L
+            anchorRealtimeMs = SystemClock.elapsedRealtime()
+            scope.launch {
+                player.seekTo(0.0)
+                player.play()
+                lastEnginePlaying = true
+                invalidateState()
+            }
+            return Futures.immediateVoidFuture()
+        }
+
+        // After the service was recreated (a reinstall, or the system reclaiming
+        // the process) the player has an item but nothing open, so play has to
+        // prepare first.  Without this the button does nothing until the user
+        // picks the file again -- and the file is still right there on screen.
+        if (playWhenReady && playbackState == Player.STATE_IDLE && items.isNotEmpty()) {
+            handlePrepare()
+            return Futures.immediateVoidFuture()
+        }
+
         if (playbackState == Player.STATE_READY) {
             scope.launch {
                 if (playWhenReady) {
