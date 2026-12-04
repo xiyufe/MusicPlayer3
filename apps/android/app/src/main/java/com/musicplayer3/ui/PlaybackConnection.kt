@@ -152,6 +152,10 @@ class PlaybackConnection(context: Context) {
                 positionSeconds = c.currentPosition / 1000.0,
                 durationSeconds = if (c.duration > 0) c.duration / 1000.0 else 0.0,
                 busy = c.playbackState == Player.STATE_BUFFERING,
+                // STATE_READY covers both "playing" and "paused": the distinction
+                // the UI needs is not those two, it is whether pressing play would
+                // resume or restart.
+                ended = c.playbackState == Player.STATE_ENDED,
                 // The engine reports "no decoder" as an empty extension list, not
                 // as a missing command; the command check catches a service that
                 // failed to come up at all.

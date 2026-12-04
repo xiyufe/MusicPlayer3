@@ -36,6 +36,15 @@ data class PlaybackUiState(
     val busy: Boolean = false,
     /** True when the native engine was built without any decoder. */
     val noDecoder: Boolean = false,
+    /**
+     * True when playback ran off the end of the file.
+     *
+     * Worth carrying separately from [isPlaying]: both "paused" and "finished"
+     * report `isPlaying == false`, but pressing play means two different things.
+     * From finished it restarts the track from zero, so the button has to look
+     * like "play again" rather than like "resume".
+     */
+    val ended: Boolean = false,
 ) {
     val progress: Float
         get() = if (durationSeconds > 0.0) {

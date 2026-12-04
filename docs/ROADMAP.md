@@ -88,7 +88,7 @@
 - [x] 通过 SAF 访问音乐目录；`Decoder` 支持从文件描述符打开（2026-12-04；`Decoder::open_fd` + `Player::open_fd`，FFmpeg 后端用 `dup()` 包自定义 `AVIOContext`；App 侧 `openUri` 走 `ContentResolver.openFileDescriptor`，不再把文件拷进缓存）
 - [x] 后台播放：`MediaSessionService` + 前台服务（2026-12-04；`PlaybackService` + `CorePlayer`，前台服务类型 `mediaPlayback`，切后台/熄屏/锁屏均连续播放）
 - [x] **Media3 `SimpleBasePlayer` 接入**：把播放/暂停/seek/位置转发给 C++ 引擎，通知栏、锁屏、蓝牙耳机按键、耳机拔出暂停由 Media3 接管（见 [DEPENDENCIES.md](DEPENDENCIES.md) §3.2）（2026-12-04；真机验证通知栏显示标题/进度、通知按钮与 `KEYCODE_MEDIA_PLAY/PAUSE` 双向可控、重开 App 后进度与状态从服务恢复）
-- [ ] 手机版 UI：底部导航、大按钮、单手可达
+- [x] 手机版 UI：底部导航、大按钮、单手可达（2026-12-04；`AppShell` 四入口 `NavigationBar`（库/播放/搜索/设置）+ 迷你播放器，`PlayerScreen` 按纵横比切横竖两种布局，三个非播放页暂为占位）
 - [ ] 移动端曲库扫描：SAF 树枚举而不是直接 `stat()`
 - [x] Android 侧 FFmpeg 交叉编译（NDK）（2026-12-04；音频专用 arm64 构建 2.0 MB，见 [DEPENDENCIES.md](DEPENDENCIES.md) §6.2）
 

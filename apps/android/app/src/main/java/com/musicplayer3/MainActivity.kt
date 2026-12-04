@@ -12,14 +12,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
-import com.musicplayer3.ui.PlaybackScreen
+import com.musicplayer3.ui.AppShell
 import com.musicplayer3.ui.theme.MusicPlayerTheme
 
 /**
@@ -81,9 +79,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun AppRoot() {
     // Scaffold is what turns the window insets into padding.  The padding is
-    // applied to the content rather than to the Scaffold so that a future
-    // NavigationBar can sit under the system bar and still be reachable.
-    Scaffold { innerPadding ->
-        PlaybackScreen(modifier = Modifier.padding(innerPadding))
-    }
+    // applied to the content rather than to the Scaffold so that the
+    // NavigationBar can sit under the system bar and still be reachable -- which
+    // is now exactly what AppShell's own Scaffold does with the bottom bar.
+    AppShell(modifier = Modifier.fillMaxSize())
 }
