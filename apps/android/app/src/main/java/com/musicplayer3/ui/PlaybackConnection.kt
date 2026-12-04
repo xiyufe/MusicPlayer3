@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 xiyufe
+
+package com.musicplayer3.ui
+
+import android.content.ComponentName
+import android.content.Context
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.MoreExecutors
+import com.musicplayer3.audio.PlaybackService
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+/**
+ * The screen's handle on the playback service.
+ *
+ * Connects a [MediaController] to [PlaybackService] and mirrors the session's
+ * state into [PlaybackUiState] for Compose.
+ *
+ * Why a controller instead of the player itself: the engine lives in the service,
+ * and the service outlives this object.  A screen holding the `Player` directly
+ * would either pin the service to the screen's lifetime or lose its state on
+ * rotation.  The controller can be created and destroyed per screen while the
+ * session keeps playing -- which is exactly the behaviour a music player needs.
+ */
+class PlaybackConnection(context: Context) {
+
+    private val appContext = context.applicationContext
+
+    private val _state = MutableStateFlow(PlaybackUiState())
+    val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
+
+    private var controller: MediaController? = null
+
+    /**
+     * Kept because `MediaController.releaseFuture` is the documented way to
+     * release a controller built from a future -- it handles the "still
+     * connecting" case that `controller?.release()` would miss.
+     */
+    private var pending: ListenableFuture<MediaController>? = null
+
+    /**
+     * Connects to the service, creating it if it is not running.
+     *
+     * `buildAsync()` returns a future because the connection is a bound-service
+     * handshake, not a constructor.  The completion listener runs on the direct
+     * executor: it only assigns a field and pushes one state value, so hopping to
+     * the main thread there would add a frame of latency for nothing.
+     */
+    fun connect() {
+        if (pending != null || controller != null) return
+
+        val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
+        val future = MediaController.Builder(appContext, token).buildAsync()
+        pending = future
+        future.addListener(
+            {
+                val built = try {
+                    future.get()
+                } catch (failure: Exception) {
+                    pending = null
+                    _state.update {
+                        it.copy(error = failure.message ?: "连接播放服务失败")
+                    }
+                    return@addListener
+                }
+                controller = built
+                built.addListener(listener)
+                syncFromController()
+            },
+            MoreExecutors.directExecutor(),
+        )
+    }
+
+    /** Releases the controller.  The service and any playback are untouched. */
+    fun release() {
+        controller = null
+        pending?.let { future ->
+            MediaController.releaseFuture(future)
+        }
+        pending = null
+    }
+
+    /** Opens [mediaItem] and starts playing it. */
+    fun play(mediaItem: MediaItem) {
+        val c = controller ?: return
+        _state.update { it.copy(busy = true, error = null) }
+        c.setMediaItem(mediaItem)
+        c.prepare()
+        c.play()
+    }
+
+    fun togglePlayPause() {
+        val c = controller ?: return
+        if (c.isPlaying) c.pause() else c.play()
+    }
+
+    fun seekToFraction(fraction: Float) {
+        val c = controller ?: return
+        val duration = c.duration
+        if (duration <= 0) return
+        c.seekTo((fraction.coerceIn(0f, 1f) * duration).toLong())
+    }
+
+    fun dismissError() {
+        _state.update { it.copy(error = null) }
+    }
+
+    /**
+     * Re-reads the position.
+     *
+     * Media3 deliberately does not dispatch position changes as events -- a
+     * 20 Hz stream of them would wake every listener for a number that is already
+     * derivable from `currentPosition`.  The screen's ticker calls this instead.
+     */
+    fun refreshPosition() {
+        val c = controller ?: return
+        if (c.mediaItemCount == 0) return
+        _state.update {
+            it.copy(
+                positionSeconds = c.currentPosition / 1000.0,
+                durationSeconds = if (c.duration > 0) c.duration / 1000.0 else 0.0,
+            )
+        }
+    }
+
+    private val listener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            syncFromController()
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            _state.update { it.copy(error = error.message ?: "播放出错") }
+        }
+    }
+
+    private fun syncFromController() {
+        val c = controller ?: return
+        val hasItem = c.mediaItemCount > 0
+        _state.update {
+            it.copy(
+                title = c.mediaMetadata.title?.toString() ?: it.title,
+                isOpen = hasItem && c.playbackState != Player.STATE_IDLE,
+                isPlaying = c.isPlaying,
+                positionSeconds = c.currentPosition / 1000.0,
+                durationSeconds = if (c.duration > 0) c.duration / 1000.0 else 0.0,
+                busy = c.playbackState == Player.STATE_BUFFERING,
+                // The engine reports "no decoder" as an empty extension list, not
+                // as a missing command; the command check catches a service that
+                // failed to come up at all.
+                noDecoder = it.noDecoder || !c.isCommandAvailable(Player.COMMAND_PREPARE),
+            )
+        }
+    }
+}

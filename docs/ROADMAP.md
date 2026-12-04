@@ -81,16 +81,16 @@
 
 目标：手机上能听完整一张专辑。**这一步不是"移植"，是主线，而且是这一版最重的活。**
 
-- [ ] Android 工具链接入（JDK 21 + SDK + NDK + Gradle）
-- [ ] Kotlin + Compose 工程骨架，Core 经 JNI 薄包装接入
-- [ ] Material 3 主题（含动态取色）、edge-to-edge + SafeArea
-- [ ] AAudio 输出后端
-- [ ] 通过 SAF 访问音乐目录；`Decoder` 支持从文件描述符打开
-- [ ] 后台播放：`MediaSessionService` + 前台服务
-- [ ] **Media3 `SimpleBasePlayer` 接入**：把播放/暂停/seek/位置转发给 C++ 引擎，通知栏、锁屏、蓝牙耳机按键、耳机拔出暂停由 Media3 接管（见 [DEPENDENCIES.md](DEPENDENCIES.md) §3.2）
+- [x] Android 工具链接入（JDK 21 + SDK + NDK + Gradle）（2026-12-04）
+- [x] Kotlin + Compose 工程骨架，Core 经 JNI 薄包装接入（2026-12-04；16 个 `Java_com_musicplayer3_audio_NativeBridge_*` 符号，`libmp3jni.so` 7.8 MB）
+- [x] Material 3 主题（含动态取色）、edge-to-edge + SafeArea（2026-12-04）
+- [x] AAudio 输出后端（2026-12-04；经 vendored miniaudio 的 `ma_backend_aaudio`，`OutputBackend::Auto` 在 Android 上先试 AAudio 再退 OpenSL ES）——**未在真机上验证出声**
+- [x] 通过 SAF 访问音乐目录；`Decoder` 支持从文件描述符打开（2026-12-04；`Decoder::open_fd` + `Player::open_fd`，FFmpeg 后端用 `dup()` 包自定义 `AVIOContext`；App 侧 `openUri` 走 `ContentResolver.openFileDescriptor`，不再把文件拷进缓存）
+- [x] 后台播放：`MediaSessionService` + 前台服务（2026-12-04；`PlaybackService` + `CorePlayer`，前台服务类型 `mediaPlayback`，切后台/熄屏/锁屏均连续播放）
+- [x] **Media3 `SimpleBasePlayer` 接入**：把播放/暂停/seek/位置转发给 C++ 引擎，通知栏、锁屏、蓝牙耳机按键、耳机拔出暂停由 Media3 接管（见 [DEPENDENCIES.md](DEPENDENCIES.md) §3.2）（2026-12-04；真机验证通知栏显示标题/进度、通知按钮与 `KEYCODE_MEDIA_PLAY/PAUSE` 双向可控、重开 App 后进度与状态从服务恢复）
 - [ ] 手机版 UI：底部导航、大按钮、单手可达
 - [ ] 移动端曲库扫描：SAF 树枚举而不是直接 `stat()`
-- [ ] Android 侧 FFmpeg 交叉编译（NDK）
+- [x] Android 侧 FFmpeg 交叉编译（NDK）（2026-12-04；音频专用 arm64 构建 2.0 MB，见 [DEPENDENCIES.md](DEPENDENCIES.md) §6.2）
 
 > 为什么这一版最重：Android 的坑（SAF、前台服务、MediaSession、JNI、交叉编译）全部集中在**平台集成层**，跟播放引擎的复杂度不在一个维度上，但**发现得越晚，返工越贵**。如果等 UI 和曲库都按桌面形态做完再上手机，"手机是主线"这句话就变成了事后重构。
 

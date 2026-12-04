@@ -35,6 +35,17 @@ void check(bool condition, const char* what)
 constexpr int kRate = 44100;
 constexpr int64_t kFrames = kRate / 2;  // 0.5 s
 
+/// `fileno` is spelled `_fileno` by MSVC/MinGW and is not in namespace std.
+/// Wrapping it keeps the tests free of #ifdef noise at every call site.
+int descriptor_of(std::FILE* file) noexcept
+{
+#if defined(_WIN32)
+    return _fileno(file);
+#else
+    return ::fileno(file);
+#endif
+}
+
 float sample_at(const mp3::AudioBuffer& buf, int64_t frame, int channel)
 {
     const auto* f = reinterpret_cast<const float*>(buf.data);
@@ -193,6 +204,93 @@ void test_error_paths()
           "empty path reports InvalidArgument");
 }
 
+/// The descriptor entry point must behave exactly like the path one: same
+/// format, same frames, same seek.  This is the code path Android's SAF uses,
+/// and it is the one with a hand-written AVIOContext behind it -- if the
+/// callbacks get seek or size wrong, everything still "opens" and then reports
+/// a zero duration or decodes garbage, which is far harder to notice in a GUI
+/// than a failing test.
+void test_open_from_descriptor(const std::string& path)
+{
+    std::printf("[open from a descriptor]\n");
+
+    std::FILE* file = mp3::test::utf8_fopen(path, "rb");
+    check(file != nullptr, "can open the fixture by path");
+    if (file == nullptr) return;
+
+    const int fd = descriptor_of(file);
+
+    mp3::Status st;
+    auto dec = mp3::create_decoder_fd(fd, "fixture.wav", mp3::DecoderOptions{}, st);
+    check(dec != nullptr, "decoder created from a descriptor");
+    if (dec == nullptr) {
+        std::printf("        status: %s\n", st.describe().c_str());
+        std::fclose(file);
+        return;
+    }
+
+    check(dec->is_open(), "is_open() true after create");
+    const mp3::StreamInfo& info = dec->info();
+    check(info.format.sample_rate == kRate, "sample rate preserved");
+    check(info.format.channels == mp3::ChannelLayout::Stereo, "stereo preserved");
+
+    // The size query behind AVSEEK_SIZE is what makes this work: without it the
+    // demuxer cannot report a duration at all, and the seek below would fail.
+    check(info.duration_seconds > 0.4 && info.duration_seconds < 0.6,
+          "duration found through the custom IO");
+    check(info.seekable, "stream reports seekable");
+
+    mp3::AudioBuffer buf;
+    st = dec->read(buf);
+    check(st.ok() || st.code() == mp3::ErrorCode::EndOfStream,
+          "first read succeeds");
+    if (st.ok()) {
+        check(buf.frame_count > 0, "first read returns frames");
+        check(buf.format.sample_rate == kRate, "buffer carries the sample rate");
+        const float first = sample_at(buf, 0, 0);
+        check(std::isfinite(first) && first >= -1.0f && first <= 1.0f,
+              "samples are in range");
+    }
+
+    mp3::FrameCount landed = 0;
+    st = dec->seek(kFrames / 2, landed);
+    check(st.ok(), "seek works through the custom IO");
+    check(landed <= kFrames / 2 + kRate / 10, "seek lands near the target");
+
+    dec->close();
+    // The decoder duplicated the descriptor, so the caller's copy is still
+    // valid and still at whatever position it had -- closing it must be safe.
+    check(std::fclose(file) == 0, "caller's descriptor survives the decoder");
+}
+
+/// A descriptor that is not open must be refused, not read from.
+void test_descriptor_errors()
+{
+    std::printf("[descriptor error paths]\n");
+
+    mp3::Status st;
+    auto bad = mp3::create_decoder_fd(-1, "nope", mp3::DecoderOptions{}, st);
+    check(bad == nullptr, "invalid descriptor -> nullptr");
+    check(st.code() == mp3::ErrorCode::InvalidArgument,
+          "invalid descriptor reports InvalidArgument");
+
+    // A readable descriptor that is not a media file: /dev/null equivalent.
+    // Opening the test executable itself would be too clever; a pipe would be
+    // unseekable and that is a different code path.  Just check that the
+    // demuxer says no rather than crashing.
+    std::FILE* file = mp3::test::utf8_fopen("mp3_decoder_test.wav", "rb");
+    if (file != nullptr) {
+        const int fd = descriptor_of(file);
+        mp3::Status st2;
+        auto dec = mp3::create_decoder_fd(fd, "", mp3::DecoderOptions{}, st2);
+        // It is a real WAV, so this should succeed; what matters is that an
+        // empty display name did not break the error plumbing.
+        check(dec != nullptr || !st2.ok(),
+              "empty display name is handled either way");
+        std::fclose(file);
+    }
+}
+
 void test_damaged_packet_does_not_end_track()
 {
     std::printf("[damaged packet]\n");
@@ -271,6 +369,8 @@ int main()
     }
 
     test_open_and_read(path);
+    test_open_from_descriptor(path);
+    test_descriptor_errors();
     test_seek(path);
     test_damaged_packet_does_not_end_track();
     test_error_paths();

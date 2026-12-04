@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Launcher icon, as a vector.
+
+    Drawn rather than shipped as PNGs: an adaptive icon needs five raster
+    densities of two layers, which is ten files that cannot be diffed, cannot be
+    recoloured, and go stale the moment the accent changes.  A vector of a
+    note inside the Material 3 seed circle is 40 lines and adapts to every
+    launcher mask.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Seed colour circle.  108x108 with the content inside the safe zone
+         (the central 66dp), which is what adaptive icons guarantee is visible
+         whatever mask the launcher applies. -->
+    <path
+        android:fillColor="#6750A4"
+        android:pathData="M54,54m-54,0a54,54 0,1 1,108 0a54,54 0,1 1,-108 0" />
+
+    <!-- Eighth note: stem, head, and flag.  The shape is drawn from a 24dp
+         Material glyph scaled to the safe zone so it keeps the familiar
+         proportions. -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M46,32 L66,28 L66,34 L50,37 L50,68.5
+            A8,8 0,1 1,44,61 L44,32 Z" />
+
+</vector>

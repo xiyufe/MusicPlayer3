@@ -49,6 +49,17 @@ public:
     /// (see `OutputMode` and the sample-rate policy in the design docs).
     Status open(const std::string& path);
 
+    /// Open a file by descriptor, for sources that have no path.
+    ///
+    /// Android's Storage Access Framework hands out `content://` URIs, which
+    /// only a content resolver can turn into bytes.  The descriptor is
+    /// duplicated, so the caller may close its own copy immediately.
+    /// `display_name` is used in error messages only.
+    ///
+    /// Everything else -- device format negotiation, the decode thread, the
+    /// position/duration reporting -- is identical to open().
+    Status open_fd(int fd, const std::string& display_name);
+
     /// Stop everything and release the device.  Safe to call when not open.
     void close();
 

@@ -39,6 +39,14 @@ constexpr std::array<std::string_view, 20> kKnownExtensions = {
 
 }  // namespace
 
+Status Decoder::open_fd(int fd, const std::string& display_name)
+{
+    (void)fd;
+    (void)display_name;
+    return make_error(ErrorCode::NotSupported,
+                      "this decoder cannot open file descriptors");
+}
+
 std::unique_ptr<Decoder> create_decoder(const std::string& path,
                                         const DecoderOptions& options,
                                         Status& status)
@@ -47,6 +55,23 @@ std::unique_ptr<Decoder> create_decoder(const std::string& path,
     return detail::create_ffmpeg_decoder(path, options, status);
 #else
     (void)path;
+    (void)options;
+    status = make_error(ErrorCode::NotSupported,
+                        "no decoder backend is compiled in yet");
+    return nullptr;
+#endif
+}
+
+std::unique_ptr<Decoder> create_decoder_fd(int fd,
+                                           const std::string& display_name,
+                                           const DecoderOptions& options,
+                                           Status& status)
+{
+#if MP3_HAVE_FFMPEG
+    return detail::create_ffmpeg_decoder_fd(fd, display_name, options, status);
+#else
+    (void)fd;
+    (void)display_name;
     (void)options;
     status = make_error(ErrorCode::NotSupported,
                         "no decoder backend is compiled in yet");

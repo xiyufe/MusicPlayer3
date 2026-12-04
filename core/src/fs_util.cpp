@@ -82,7 +82,9 @@ bool read_at(std::FILE* file, std::int64_t offset, void* buffer, std::size_t siz
     // Not std::_fseeki64: the CRT declares it at global scope only.
     if (_fseeki64(file, offset, SEEK_SET) != 0) return false;
 #else
-    if (std::fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0) return false;
+    // Not std::fseeko: like _fseeki64 above, the POSIX name is declared at global
+    // scope.  libc++ on Android does not pull it into namespace std at all.
+    if (fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0) return false;
 #endif
     return std::fread(buffer, 1, size, file) == size;
 }

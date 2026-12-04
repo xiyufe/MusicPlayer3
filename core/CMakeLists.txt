@@ -39,7 +39,13 @@ set(MP3_CORE_SOURCES
 # It is its own target rather than another file in mp3_core because it is C, and
 # mp3_core carries C++-only warning flags (-Wold-style-cast and friends) that GCC
 # rejects on C translation units.
-set(MP3_UTF8PROC_DIR ${PROJECT_SOURCE_DIR}/third_party/utf8proc)
+# The repository root, derived from this file's own location rather than from
+# PROJECT_SOURCE_DIR: the Android build adds core/ as a subdirectory of a CMake
+# project rooted at apps/android/app/src/main/cpp, where PROJECT_SOURCE_DIR
+# points somewhere else entirely.  This file is always at <root>/core.
+get_filename_component(MP3_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+
+set(MP3_UTF8PROC_DIR ${MP3_REPO_ROOT}/third_party/utf8proc)
 if(EXISTS ${MP3_UTF8PROC_DIR}/utf8proc.c)
     add_library(mp3_utf8proc STATIC ${MP3_UTF8PROC_DIR}/utf8proc.c)
     target_include_directories(mp3_utf8proc PUBLIC ${MP3_UTF8PROC_DIR})
@@ -55,7 +61,7 @@ endif()
 # Vendored as a single header under third_party/, so it is not "found", it is
 # either checked in or not.  When it is absent the library still builds and
 # create_audio_output() reports NotSupported for the real backends.
-set(MP3_MINIAUDIO_DIR ${PROJECT_SOURCE_DIR}/third_party/miniaudio)
+set(MP3_MINIAUDIO_DIR ${MP3_REPO_ROOT}/third_party/miniaudio)
 option(MP3_ENABLE_MINIAUDIO "Build the miniaudio audio output backend" ON)
 
 if(MP3_ENABLE_MINIAUDIO AND EXISTS ${MP3_MINIAUDIO_DIR}/miniaudio.h)
@@ -162,7 +168,18 @@ set(MP3_FFMPEG_ROOT "" CACHE PATH
 
 # pkg-config is also what finds TagLib and SQLite below, so it is looked up
 # unconditionally -- not only on the FFmpeg branch that uses it.
-find_package(PkgConfig QUIET)
+#
+# Except when cross-compiling for Android.  There the pkg-config on the build
+# machine describes the *host*: it happily hands back MSYS2's include directory,
+# and the NDK's clang then parses MSVC's corecrt.h and dies on __declspec.  The
+# Android build gets its backends from the NDK sysroot or from vendored sources,
+# never from whatever is installed next to the compiler running the build.
+if(ANDROID)
+    message(STATUS "MusicPlayer3: cross-compiling for Android -- skipping pkg-config backends")
+    set(PkgConfig_FOUND FALSE)
+else()
+    find_package(PkgConfig QUIET)
+endif()
 
 if(MP3_FFMPEG_ROOT)
     set(MP3_FFMPEG_INCLUDE_DIR "${MP3_FFMPEG_ROOT}/include")
@@ -171,14 +188,37 @@ if(MP3_FFMPEG_ROOT)
     # The major versions are part of the file names (avcodec-63.dll and so on),
     # so they are found rather than hardcoded -- a future major bump must not
     # silently pick up a stale library from the other build.
-    find_library(MP3_AVFORMAT_LIB NAMES avformat
-        PATHS "${MP3_FFMPEG_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
-    find_library(MP3_AVCODEC_LIB NAMES avcodec
-        PATHS "${MP3_FFMPEG_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
-    find_library(MP3_AVUTIL_LIB NAMES avutil
-        PATHS "${MP3_FFMPEG_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
-    find_library(MP3_SWRESAMPLE_LIB NAMES swresample
-        PATHS "${MP3_FFMPEG_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+    #
+    # Android takes the explicit path instead of find_library.  The NDK toolchain
+    # sets CMAKE_FIND_ROOT_PATH_MODE_LIBRARY to ONLY, which re-roots every search
+    # -- including the ones given with PATHS -- under the sysroot, so a prefix
+    # outside it can never be found however correct the path is.  There is also
+    # nothing to choose between: the vendored directory holds exactly one build
+    # of each library, for exactly the ABI being compiled.
+    if(ANDROID)
+        # The libraries live under <prefix>/lib/<abi>/, the same shape the
+        # packaging step wants (jniLibs/<abi>/*.so), so the directory is used as
+        # is for both linking and packaging instead of keeping two copies.
+        set(_ffmpeg_abi_lib_dir "${MP3_FFMPEG_LIB_DIR}/${ANDROID_ABI}")
+        foreach(_fflib avformat avcodec avutil swresample)
+            string(TOUPPER "${_fflib}" _fflib_upper)
+            set(MP3_${_fflib_upper}_LIB "${_ffmpeg_abi_lib_dir}/lib${_fflib}.so")
+            if(NOT EXISTS "${MP3_${_fflib_upper}_LIB}")
+                message(FATAL_ERROR
+                    "MP3_FFMPEG_ROOT=${MP3_FFMPEG_ROOT} has no "
+                    "${_ffmpeg_abi_lib_dir}/lib${_fflib}.so")
+            endif()
+        endforeach()
+    else()
+        find_library(MP3_AVFORMAT_LIB NAMES avformat
+            PATHS "${MP3_FFMPEG_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+        find_library(MP3_AVCODEC_LIB NAMES avcodec
+            PATHS "${MP3_FFMPEG_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+        find_library(MP3_AVUTIL_LIB NAMES avutil
+            PATHS "${MP3_FFMPEG_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+        find_library(MP3_SWRESAMPLE_LIB NAMES swresample
+            PATHS "${MP3_FFMPEG_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+    endif()
 
     if(NOT EXISTS "${MP3_FFMPEG_INCLUDE_DIR}/libavcodec/avcodec.h")
         message(FATAL_ERROR

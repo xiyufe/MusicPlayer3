@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Application manifest.
+
+    There is deliberately no `android:configChanges` shortcut here: rotation and
+    resizing are handled by Compose recomposition, and the activity is a single
+    one for the whole app.
+
+    The permissions are only the ones playback actually needs, and each one is
+    forced by a platform rule rather than chosen:
+
+    - FOREGROUND_SERVICE / FOREGROUND_SERVICE_MEDIA_PLAYBACK: from Android 14 an
+      app cannot start a foreground service without declaring its type, and the
+      media playback type requires this specific pair.  Without them the service
+      is killed within seconds of the screen going off.
+    - POST_NOTIFICATIONS: from Android 13 the media notification is a notification
+      like any other and needs the runtime grant.  It is requested from the
+      activity, not here; declining it does not stop playback, it stops the
+      notification — which is why the code treats the permission as optional.
+
+    Still no storage permission: reading audio goes through the Storage Access
+    Framework, which hands out per-document grants and needs none
+    (docs/ARCHITECTURE.md 4).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.MusicPlayer3">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.MusicPlayer3"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            MediaSessionService reads this intent filter to find the session when
+            a controller asks for one by component.  The foreground service type
+            is what tells the system this process is doing playback, which is what
+            exempts it from the background start restrictions and keeps it alive
+            with the screen off.
+        -->
+        <service
+            android:name=".audio.PlaybackService"
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback">
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaSessionService" />
+            </intent-filter>
+        </service>
+
+    </application>
+
+</manifest>
+

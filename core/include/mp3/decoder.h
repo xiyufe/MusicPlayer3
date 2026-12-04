@@ -77,6 +77,22 @@ public:
     /// Open a file for decoding.  On success, info() returns valid data.
     virtual Status open(const std::string& path) = 0;
 
+    /// Open from an already-open OS file descriptor.
+    ///
+    /// Android hands out `content://` URIs, which have no filesystem path at
+    /// all: the only way to read one is a descriptor from the content resolver.
+    /// Without this entry point the app has to copy every picked file into its
+    /// own cache first, which is both slow and wrong for a library of any size.
+    ///
+    /// The decoder takes ownership of a *duplicate*: it dups `fd` internally,
+    /// so the caller keeps its descriptor and the two lifetimes never have to
+    /// be negotiated.  `display_name` appears in error messages only -- a
+    /// descriptor has no name, and "cannot open ''" helps nobody.
+    ///
+    /// The default implementation reports NotSupported.  A backend that can
+    /// only read by path is still a valid decoder; it just cannot serve SAF.
+    virtual Status open_fd(int fd, const std::string& display_name);
+
     /// Release the file handle.  Safe to call on a closed decoder.
     virtual void close() = 0;
 
@@ -130,6 +146,18 @@ struct DecoderOptions {
 MP3_API std::unique_ptr<Decoder> create_decoder(const std::string& path,
                                                 const DecoderOptions& options,
                                                 Status& status);
+
+/// Create a decoder for an already-open OS file descriptor.
+///
+/// The descriptor is duplicated, so the caller may close its own copy as soon
+/// as this returns; see Decoder::open_fd().  `display_name` is used for error
+/// messages only.
+///
+/// Returns nullptr and sets `status` when no backend can open descriptors.
+MP3_API std::unique_ptr<Decoder> create_decoder_fd(int fd,
+                                                   const std::string& display_name,
+                                                   const DecoderOptions& options,
+                                                   Status& status);
 
 /// File extensions the current build can open, lower case, no leading dot.
 /// Intended for file dialogs and library scanners.

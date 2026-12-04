@@ -38,6 +38,12 @@ extern "C" {
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "mp3/audio_format.h"
 #include "mp3/core.h"
 
@@ -60,6 +66,85 @@ constexpr int kDefaultMaxFramesPerRead = 8192;
 /// counter resets on every good frame, so 32 means "32 consecutive failures",
 /// not "32 failures in the file".
 constexpr int kMaxConsecutiveDecodeErrors = 32;
+
+/// Buffer libavformat reads through when the decoder was given a descriptor
+/// instead of a path.  32 KiB is what FFmpeg's own file protocol uses; the
+/// demuxers are tuned around it, and a smaller buffer turns a seek into a
+/// storm of read() calls on a file that is already in the page cache.
+constexpr int kFdIoBufferSize = 32768;
+
+/// State behind the custom AVIOContext.  Owns the duplicated descriptor; freed
+/// by FFmpegDecoder::release().
+struct FdIo {
+    int fd = -1;
+};
+
+#if defined(_WIN32)
+int mp3_dup_fd(int fd) { return ::_dup(fd); }
+int mp3_close_fd(int fd) { return ::_close(fd); }
+std::int64_t mp3_lseek_fd(int fd, std::int64_t offset, int whence)
+{
+    return ::_lseeki64(fd, offset, whence);
+}
+ssize_t mp3_read_fd(int fd, void* buffer, std::size_t size)
+{
+    return ::_read(fd, buffer, static_cast<unsigned int>(size));
+}
+#else
+int mp3_dup_fd(int fd) { return ::dup(fd); }
+int mp3_close_fd(int fd) { return ::close(fd); }
+std::int64_t mp3_lseek_fd(int fd, std::int64_t offset, int whence)
+{
+    return ::lseek(fd, static_cast<off_t>(offset), whence);
+}
+ssize_t mp3_read_fd(int fd, void* buffer, std::size_t size)
+{
+    return ::read(fd, buffer, size);
+}
+#endif
+
+/// AVIOContext read callback.  Returns bytes read, or a negative AVERROR.
+///
+/// End of file must be reported as AVERROR_EOF, never as 0.  avio.h says so in
+/// as many words ("For stream protocols, must never return 0 but rather a
+/// proper AVERROR code"), and the reason is visible in fill_buffer(): it sets
+/// eof_reached only on a negative return, so a 0 makes the buffer stay empty
+/// while eof_reached stays false -- avformat_find_stream_info then asks again
+/// forever.  That was the hang this callback used to cause.
+int fd_read_packet(void* opaque, std::uint8_t* buffer, int buffer_size)
+{
+    auto* io = static_cast<FdIo*>(opaque);
+    if (io == nullptr || io->fd < 0 || buffer_size <= 0) return AVERROR(EINVAL);
+
+    const ssize_t got =
+        mp3_read_fd(io->fd, buffer, static_cast<std::size_t>(buffer_size));
+    if (got < 0) return AVERROR(errno);
+    if (got == 0) return AVERROR_EOF;
+    return static_cast<int>(got);
+}
+
+/// AVIOContext seek callback.  `whence` may carry AVSEEK_SIZE, which asks for
+/// the stream size rather than a move; answering it with the real size is what
+/// lets the demuxer report a duration and lets seeking work at all.
+std::int64_t fd_seek(void* opaque, std::int64_t offset, int whence)
+{
+    auto* io = static_cast<FdIo*>(opaque);
+    if (io == nullptr || io->fd < 0) return AVERROR(EINVAL);
+
+    if ((whence & AVSEEK_SIZE) != 0) {
+        const std::int64_t current = mp3_lseek_fd(io->fd, 0, SEEK_CUR);
+        const std::int64_t size = mp3_lseek_fd(io->fd, 0, SEEK_END);
+        // Restore the position: a size query must not move the read head, and
+        // the demuxer will not expect it to have moved.
+        if (current >= 0) mp3_lseek_fd(io->fd, current, SEEK_SET);
+        return size;
+    }
+
+    const int plain = whence & ~AVSEEK_FORCE;
+    const std::int64_t result = mp3_lseek_fd(io->fd, offset, plain);
+    if (result < 0) return AVERROR(errno);
+    return result;
+}
 
 std::string av_error_string(int err)
 {
@@ -118,6 +203,7 @@ public:
     FFmpegDecoder& operator=(const FFmpegDecoder&) = delete;
 
     Status open(const std::string& path) override;
+    Status open_fd(int fd, const std::string& display_name) override;
     void close() override;
     [[nodiscard]] bool is_open() const noexcept override { return opened_; }
     [[nodiscard]] const StreamInfo& info() const noexcept override { return info_; }
@@ -143,6 +229,12 @@ private:
     /// Drop `frames` whole frames from the front of `pending_`.
     void drop_front_frames(FrameCount frames);
 
+    /// Open the demuxer for whatever `format_` already points at.  Shared by
+    /// open() (which lets libavformat open the path itself) and open_fd()
+    /// (which has already attached a custom AVIOContext).  `what` is the name
+    /// used in error messages.
+    Status finish_open(const std::string& what);
+
     void release();
 
     DecoderOptions options_;
@@ -150,6 +242,12 @@ private:
     bool opened_ = false;
 
     AVFormatContext* format_ = nullptr;
+    /// Non-null only when the decoder was opened from a descriptor.  Owned by
+    /// this object, but deliberately *not* freed through the format context:
+    /// with AVFMT_FLAG_CUSTOM_IO, libavformat leaves `pb` to the caller.
+    AVIOContext* avio_ = nullptr;
+    /// State for the AVIO callbacks; freed together with `avio_`.
+    FdIo* fd_io_ = nullptr;
     AVCodecContext* codec_ = nullptr;
     AVStream* stream_ = nullptr;
     int stream_index_ = -1;
@@ -202,6 +300,17 @@ void FFmpegDecoder::release()
     if (format_ != nullptr) {
         avformat_close_input(&format_);
     }
+    // After avformat_close_input, and only then: with AVFMT_FLAG_CUSTOM_IO the
+    // library leaves `pb` alone, so the buffer and the context are ours to free.
+    if (avio_ != nullptr) {
+        av_freep(&avio_->buffer);
+        avio_context_free(&avio_);
+    }
+    if (fd_io_ != nullptr) {
+        if (fd_io_->fd >= 0) mp3_close_fd(fd_io_->fd);
+        delete fd_io_;
+        fd_io_ = nullptr;
+    }
     stream_ = nullptr;
     stream_index_ = -1;
 }
@@ -235,12 +344,83 @@ Status FFmpegDecoder::open(const std::string& path)
         return make_error(ErrorCode::IoError,
                           "cannot open '" + path + "': " + av_error_string(ret));
     }
+    return finish_open(path);
+}
 
-    ret = avformat_find_stream_info(format_, nullptr);
+Status FFmpegDecoder::open_fd(int fd, const std::string& display_name)
+{
+    if (fd < 0) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "decoder file descriptor is invalid");
+    }
+    if (opened_) close();
+
+    const std::string what =
+        display_name.empty() ? std::string("<descriptor>") : display_name;
+
+    // Dup before anything else.  The decoder must own a descriptor whose
+    // lifetime it controls, and the caller may close its own copy the moment
+    // this returns.  It also means an lseek in the caller cannot move the read
+    // position out from under the demuxer.
+    const int owned = mp3_dup_fd(fd);
+    if (owned < 0) {
+        return make_error(ErrorCode::IoError,
+                          "cannot duplicate the file descriptor for '" + what +
+                              "': " + std::strerror(errno));
+    }
+    fd_io_ = new FdIo{owned};
+
+    auto* buffer = static_cast<unsigned char*>(av_malloc(kFdIoBufferSize));
+    if (buffer == nullptr) {
+        release();
+        return make_error(ErrorCode::OutOfMemory,
+                          "cannot allocate demuxer buffer");
+    }
+    avio_ = avio_alloc_context(buffer, kFdIoBufferSize, 0, fd_io_,
+                               &fd_read_packet, nullptr, &fd_seek);
+    if (avio_ == nullptr) {
+        // avio_alloc_context does not take ownership when it fails.
+        av_free(buffer);
+        release();
+        return make_error(ErrorCode::OutOfMemory,
+                          "cannot allocate demuxer context");
+    }
+    // Tell libavformat the stream can seek.  avio_alloc_context only knows a
+    // seek callback exists; it does not set the capability flag, and without
+    // this flag the demuxers treat the input as an unseekable pipe.  For a
+    // WAV that is fatal in a quiet way: the demuxer cannot re-read the header,
+    // so find_stream_info keeps asking for more data, the read callback keeps
+    // returning 0 at end of file, and the open call never returns.  That is
+    // exactly the hang this flag removes.
+    avio_->seekable = AVIO_SEEKABLE_NORMAL;
+
+    format_ = avformat_alloc_context();
+    if (format_ == nullptr) {
+        release();
+        return make_error(ErrorCode::OutOfMemory,
+                          "cannot allocate format context");
+    }
+    // The demuxer reads through our callbacks.  AVFMT_FLAG_CUSTOM_IO is what
+    // tells libavformat not to close (or free) `pb` for us -- release() does it.
+    format_->pb = avio_;
+    format_->flags |= AVFMT_FLAG_CUSTOM_IO;
+
+    const int ret = avformat_open_input(&format_, nullptr, nullptr, nullptr);
+    if (ret < 0) {
+        release();
+        return make_error(ErrorCode::IoError,
+                          "cannot open '" + what + "': " + av_error_string(ret));
+    }
+    return finish_open(what);
+}
+
+Status FFmpegDecoder::finish_open(const std::string& what)
+{
+    int ret = avformat_find_stream_info(format_, nullptr);
     if (ret < 0) {
         release();
         return make_error(ErrorCode::DecodeError,
-                          "cannot read stream info from '" + path +
+                          "cannot read stream info from '" + what +
                               "': " + av_error_string(ret));
     }
 
@@ -248,7 +428,7 @@ Status FFmpegDecoder::open(const std::string& path)
     if (ret < 0) {
         release();
         return make_error(ErrorCode::NotSupported,
-                          "no audio stream in '" + path + "'");
+                          "no audio stream in '" + what + "'");
     }
     stream_index_ = ret;
     stream_ = format_->streams[stream_index_];
@@ -690,6 +870,17 @@ std::unique_ptr<Decoder> create_ffmpeg_decoder(const std::string& path,
 {
     auto decoder = std::make_unique<FFmpegDecoder>(options);
     status = decoder->open(path);
+    if (!status) return nullptr;
+    return decoder;
+}
+
+std::unique_ptr<Decoder> create_ffmpeg_decoder_fd(int fd,
+                                                  const std::string& display_name,
+                                                  const DecoderOptions& options,
+                                                  Status& status)
+{
+    auto decoder = std::make_unique<FFmpegDecoder>(options);
+    status = decoder->open_fd(fd, display_name);
     if (!status) return nullptr;
     return decoder;
 }

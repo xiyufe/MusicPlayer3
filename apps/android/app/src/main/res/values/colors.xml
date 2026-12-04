@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Material 3 dark surface.  Used for the window background so the first
+         frame before Compose draws matches the app's own surface colour. -->
+    <color name="window_background">#141218</color>
+
+    <!-- Adaptive icon background: the same seed as Theme.qml on the desktop, so
+         both front ends start from one brand colour (docs/ARCHITECTURE.md 9). -->
+    <color name="ic_launcher_background">#6750A4</color>
+</resources>

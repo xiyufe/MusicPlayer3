@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Window theme.
+
+    The UI itself is Compose and draws everything, so this theme only has to
+    cover the frames before the first composition: the window background and the
+    system bars.  Its parent is the platform Material theme rather than an
+    AppCompat one — the app has no AppCompat dependency and no XML layouts, so
+    pulling in a whole view-based theme stack to style one window would be dead
+    weight.
+
+    The background is the same colour as Material 3's dark surface
+    (#141218), so the first frame does not flash a lighter colour before Compose
+    paints.  Dynamic colour, when it is enabled later, cannot affect this: it
+    runs after the window is already up.
+-->
+<resources>
+
+    <style name="Theme.MusicPlayer3" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+        <!-- Edge to edge is mandatory from targetSdk 35 on; making the bars
+             transparent here means the very first frame is already full-bleed
+             instead of showing opaque bars that jump away one frame later. -->
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <!-- Light icons on a dark background.  This is a dark-only theme for
+             now; the light theme arrives with the real theming layer. -->
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+
+</resources>

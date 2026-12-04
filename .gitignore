@@ -97,6 +97,15 @@ play_stats_test_data/
 # without them still passes the whole suite.
 test_music/
 
+# ---- Android build scratch ----
+# Gradle's own state, the NDK/CMake staging tree, and the machine-specific SDK
+# path.  None of it is source: a clone regenerates all of it from build.gradle.kts
+# plus the SDK/NDK that the developer already has.  `build/` is covered above.
+apps/android/.gradle/
+apps/android/app/.cxx/
+apps/android/local.properties
+*.hprof
+
 # ---- Vendored prebuilt FFmpeg (audio-only build) ----
 # These are build inputs, not build output: both the MP3_FFMPEG_ROOT path and the
 # pkg-config path need the headers and import libraries to compile, so a clone
@@ -104,3 +113,7 @@ test_music/
 # MinGW import libraries, so re-include them explicitly.
 !third_party/ffmpeg-audio/win64/bin/*.dll
 !third_party/ffmpeg-audio/win64/lib/*.dll.a
+# Android: the same rule, for the arm64 cross build.  The .so files sit under
+# lib/<abi>/ because that is the layout both the linker and the packaging step
+# want; headers are not ignored to begin with.
+!third_party/ffmpeg-audio/android-arm64/lib/*/*.so

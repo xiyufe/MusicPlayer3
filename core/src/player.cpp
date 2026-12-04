@@ -123,6 +123,7 @@ public:
     ~Impl() { close(); }
 
     Status open(const std::string& path);
+    Status open_fd(int fd, const std::string& display_name);
     void close();
     Status play();
     void pause();
@@ -172,6 +173,12 @@ public:
     }
 
 private:
+    /// The body of both open() and open_fd(): everything except how the bytes
+    /// are reached is identical, and duplicating 90 lines to change one call
+    /// would guarantee the two drift apart.  `fd < 0` means "open by path".
+    Status open_with_source(const std::string& path, int fd,
+                            const std::string& display_name);
+
     void decode_loop();
     void render(uint8_t* dst, int frame_count);
     void stop_thread();
@@ -273,6 +280,17 @@ private:
 
 Status Player::Impl::open(const std::string& path)
 {
+    return open_with_source(path, -1, std::string());
+}
+
+Status Player::Impl::open_fd(int fd, const std::string& display_name)
+{
+    return open_with_source(std::string(), fd, display_name);
+}
+
+Status Player::Impl::open_with_source(const std::string& path, int fd,
+                                      const std::string& display_name)
+{
     close();
 
     Status status;
@@ -304,7 +322,8 @@ Status Player::Impl::open(const std::string& path)
 
     DecoderOptions options;
     options.output_format = wanted;
-    auto decoder = create_decoder(path, options, status);
+    auto decoder = fd >= 0 ? create_decoder_fd(fd, display_name, options, status)
+                           : create_decoder(path, options, status);
     if (!decoder) {
         return status;
     }
@@ -343,7 +362,10 @@ Status Player::Impl::open(const std::string& path)
 
     {
         std::lock_guard<std::mutex> lock(path_mutex_);
-        path_ = path;
+        // The path is what the UI shows and what the queue stores; a descriptor
+        // has no path, so the display name stands in for it.  It is never
+        // reopened by path, so this cannot be mistaken for a real location.
+        path_ = fd >= 0 ? display_name : path;
     }
 
     playhead_.store(0, std::memory_order_relaxed);
@@ -792,6 +814,10 @@ Player::Player() : impl_(std::make_unique<Impl>()) {}
 Player::~Player() = default;
 
 Status Player::open(const std::string& path) { return impl_->open(path); }
+Status Player::open_fd(int fd, const std::string& display_name)
+{
+    return impl_->open_fd(fd, display_name);
+}
 void Player::close() { impl_->close(); }
 bool Player::is_open() const noexcept { return impl_->is_open(); }
 bool Player::is_playing() const noexcept { return impl_->is_playing(); }

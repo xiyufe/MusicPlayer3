@@ -139,7 +139,7 @@
 
 | 目标 | 预算 | 现状 |
 | --- | --- | --- |
-| Android APK（发布签名） | ≤ 20 MB | Kotlin + Compose 原生约 12–18 MB（Compose 运行时基础开销 1–2 MB） |
+| Android APK（发布签名） | ≤ 20 MB | **实测 19,139,082 B（18.3 MiB）**，arm64 单 ABI，含 FFmpeg 2.0 MB（见 §6.2）。Compose 的 dex 占 25.4 MB 未压缩、压缩后约 11 MB |
 | Android 装完占用 | ≤ 40 MB | — |
 | Windows 安装包 | ≤ 40 MB | Qt 动态链接 + 精简 FFmpeg 约 30 MB（FFmpeg 部分实测 2.07 MB） |
 | Windows 装完占用 | ≤ 90 MB | — |
@@ -229,6 +229,73 @@ PKG_CONFIG_PATH="<repo>/third_party/ffmpeg-audio/win64/lib/pkgconfig" \
 
 **两条路都验证过**：`ctest` 均为 11/11，且都是从暂存区的干净导出里跑通的（不是只在开发目录里能编）。major 版本必须与开发期一致（当前 9.x）。
 
+### 6.2 Android：同一套配置，NDK 交叉编译
+
+Android 端用**同一份 `--enable-*` 列表**编译第二份 FFmpeg，理由不是省事，而是两端必须对"什么算支持"给出同一个答案：桌面能放的 APE，手机放不了，用户会认为是 bug 而不是平台差异。
+
+源码树与产物目录（都在仓库外，因为 FFmpeg 的 makefile 把绝对路径烤进生成的 Makefile，两个平台不能共用一棵树）：
+
+| 用途 | 路径 |
+| --- | --- |
+| 构建脚本 | `D:/Existent/DSH_TOOL/build-ffmpeg-android.sh` |
+| 源码（独立于 Windows 的 `ffmpeg-9.1` 树） | `D:/Existent/DSH_TOOL/ffmpeg-android-src` |
+| 暂存前缀 | `D:/Existent/DSH_TOOL/ffmpeg-android-arm64` |
+
+与 Windows 版的差异只有交叉编译参数：
+
+```text
+--target-os=android --arch=aarch64 --cpu=armv8-a --enable-cross-compile
+--sysroot=$NDK/toolchains/llvm/prebuilt/windows-x86_64/sysroot
+--cross-prefix=.../llvm-  --cc=.../aarch64-linux-android26-clang
+--ar=llvm-ar --ranlib=llvm-ranlib --strip=llvm-strip --nm=llvm-nm
+--extra-cflags="-fPIC -O3"  --extra-ldflags="-Wl,-z,max-page-size=16384"
+```
+
+`--target-os=android` 而不是 `linux`：Android 的 bionic libc 没有 `pthread_cancel`、没有 System V IPC，FFmpeg 的 configure 为 android 目标专门关掉了这些探测。`max-page-size=16384` 是 Android 15 起的 16 KB 页要求，缺了它 APK 在那些设备上装不上（实测 `llvm-readelf -l` 的 LOAD 段对齐是 `0x4000`）。
+
+**实测产物（`third_party/ffmpeg-audio/android-arm64/`，已 vendor 进仓库）：**
+
+| 文件 | 大小 |
+| --- | --- |
+| `libavcodec.so` | 822,872 B |
+| `libavformat.so` | 539,184 B |
+| `libavutil.so` | 573,728 B |
+| `libswresample.so` | 77,200 B |
+| 合计 | **2,012,984 B** |
+
+与 Windows 版 2,067,548 B 相差 2.6%，差异来自两个平台的编译器与优化器，不是配置不同。
+
+目录形状与 Windows 版不同，是 Android 打包要求决定的：
+
+```text
+third_party/ffmpeg-audio/android-arm64/
+  include/libavcodec|libavformat|libavutil|libswresample/*.h   (1.5 MB)
+  lib/arm64-v8a/libav{codec,format,util}.so, libswresample.so  (2.0 MB)
+```
+
+`lib/<abi>/` 这一层不能省：AGP 的 `mergeDebugNativeLibs` 按 `jniLibs/<abi>/*.so` 认 ABI，平铺一层会报 `out extracted from path ...\libavcodec.so is not an ABI`。既然打包要这个形状，链接也直接用它，不另外维护一份副本。
+
+**头文件只装公开的那一套。** `make install` 在这台机器上会失败（MSYS sh 处理 `ffbuild/library.mak` 的引号时报 `unexpected EOF while looking for matching '"'`），所以头文件是手工装的——但**不是**把源码树里的 `.h` 全拷（那会带进 746 个内部头、11 MB），而是只拷 Windows 版公开头文件集里的同名文件：`libavcodec` 25 个、`libavformat` 4 个、`libavutil` 103 个、`libswresample` 3 个，共 1.5 MB。两端公开 API 完全相同，这是"同一 major 版本"的直接好处。
+
+**CMake 侧的 Android 分支**（`core/CMakeLists.txt`）：不能走 `find_library`。NDK toolchain 把 `CMAKE_FIND_ROOT_PATH_MODE_LIBRARY` 设成 `ONLY`，这会把**所有**搜索——包括用 `PATHS` 显式指定的——重新根到 sysroot 下，于是仓库里的前缀永远找不到。所以 Android 分支直接用绝对路径 `set(MP3_AVFORMAT_LIB "${MP3_FFMPEG_LIB_DIR}/${ANDROID_ABI}/libavformat.so")` 并逐个 `EXISTS` 检查。反正那个目录里每个库只有一份、也只对应一个 ABI，没有"选错"的可能。
+
+**Gradle 侧**（`apps/android/app/build.gradle.kts`）：
+
+```kotlin
+ndk { abiFilters += listOf("arm64-v8a") }
+sourceSets["main"].jniLibs.srcDir(
+    rootProject.file("../../third_party/ffmpeg-audio/android-arm64/lib"),
+)
+// arguments 里加
+"-DMP3_FFMPEG_ROOT=${rootProject.projectDir}/../../third_party/ffmpeg-audio/android-arm64",
+```
+
+`abiFilters` 只剩 arm64 是因为 vendored FFmpeg 是 arm64 交叉构建：x86_64 切片链不上它，要加就得再编一份 FFmpeg 给模拟器用，而这个项目不用模拟器做测试。
+
+`.gitignore` 里原有的 `*.so` 规则会吃掉这四个文件，所以照 Windows 的 `.dll` 写法补了 `!third_party/ffmpeg-audio/android-arm64/lib/*/*.so`。
+
+**pkg-config 在 Android 上被显式关掉。** 交叉编译时机器上的 pkg-config 描述的是**构建机**：它会老老实实返回 MSYS2 的 include 目录，然后 NDK 的 clang 去解析 MSVC 的 `corecrt.h`，死在 `'__declspec' attributes are not enabled`。`core/CMakeLists.txt` 因此在 `if(ANDROID)` 分支里直接 `set(PkgConfig_FOUND FALSE)`——Android 的后端只来自 NDK sysroot 或 vendored 源码，绝不来自编译器旁边装的东西。
+
 **Windows 端 Qt 用动态链接而不是静态链接：** 静态链接 Qt 需要自己构建整套 Qt（数小时），且会让 GPL 合规更绕（静态链入 GPL 的 Qt）。动态链接的代价是发布时是一棵 DLL 树而不是单个 exe，用安装包或 `windeployqt` + 压缩解决。
 
 ## 7. 引入新依赖的流程
@@ -255,7 +322,7 @@ PKG_CONFIG_PATH="<repo>/third_party/ffmpeg-audio/win64/lib/pkgconfig" \
 
 | 名称 | 层 | 许可证 | 引入方式 | 是否已在仓库 |
 | --- | --- | --- | --- | --- |
-| FFmpeg | Core | LGPL-2.1+ | pkg-config（Windows）、NDK 交叉编译（Android，v0.4） | 未引入 |
+| FFmpeg | Core | LGPL-2.1+ | vendored 音频专用构建：win64（Windows）、arm64-v8a（Android）；pkg-config 为备选 | **已引入**（`third_party/ffmpeg-audio/`） |
 | miniaudio | Core | PD / MIT-0 | vendor 单头文件 | 未引入 |
 | TagLib | Core | LGPL-2.1 | pkg-config | 未引入 |
 | SQLite | Core | PD | pkg-config / 系统 | 未引入（`MP3_HAVE_SQLITE3` 已预留） |
@@ -264,5 +331,5 @@ PKG_CONFIG_PATH="<repo>/third_party/ffmpeg-audio/win64/lib/pkgconfig" \
 | nlohmann/json | Core | MIT | vendor 单头文件 | 未引入 |
 | SHA-256 | Core | PD | vendor 单文件 | 未引入 |
 | Qt 6 (qtbase, qtdeclarative) | App/UI（Windows） | GPL-3.0 | 动态链接 | 未引入 |
-| Media3 | App（Android） | Apache-2.0 | Gradle | 未引入 |
+| Media3（`media3-session`） | App（Android） | Apache-2.0 | Gradle | **已引入**（1.11.1，2026-12-04；只取 `media3-session`，连带 `media3-common`/`media3-datasource`/`media3-database`） |
 | Compose + Material3 | UI（Android） | Apache-2.0 | Gradle | 未引入 |

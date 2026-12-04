@@ -1204,6 +1204,12 @@ Status LibraryStore::delete_tracks(const std::vector<std::int64_t>& track_ids, i
 
 namespace mp3 {
 
+// The header holds the pimpl through a unique_ptr, so the type has to be
+// complete wherever the destructor is instantiated.  The other stores already
+// carry an empty Impl in their stub branch; this one was missing it, which only
+// shows up in a build that has no SQLite -- the Android cross build.
+struct LibraryStore::Impl {};
+
 LibraryStore::LibraryStore() = default;
 LibraryStore::~LibraryStore() = default;
 

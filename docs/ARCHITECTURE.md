@@ -129,12 +129,16 @@ struct Status {
 | 位精确可达性 | 独占模式可做到（WASAPI exclusive） | 基本不可达：仅 Android 14+ 部分 USB DAC 支持 `MIXER_BEHAVIOR_BIT_PERFECT`，且为可选设备特性 |
 | 缓冲大小 | 可低至 64 帧 | 通常 192–960 帧，由系统决定 |
 | 采样率切换 | 重开流，断点至多几十毫秒 | 同；但 `Shared` 模式下 AAudio 走系统混音，通常固定 48 kHz |
-| 后台播放 | 窗口关闭即退出（可配置） | 必须前台服务 + 通知（Java 侧 `extends Service`） |
+| 后台播放 | 窗口关闭即退出（可配置） | `MediaSessionService` 前台服务 + 通知（T-B32） |
 | 文件访问 | 任意路径 | SAF（`content://` URI）或授权目录 |
 | 曲库扫描 | 直接 `stat()` 枚举目录 | 走 SAF 树枚举（`DocumentFile`），拿不到真实路径、拿不到 `stat` 时间戳 |
 | 元数据来源 | 文件本身 | 文件本身；MediaStore 可作补充 |
 
 `AudioOutput` 接口将这些差异封装在两个实现后面；`Decoder` 在 Android 上需要通过文件描述符打开（`content://` URI 先由 App 层解析成 fd），这是它唯一需要平台适配的地方。
+
+这个 fd 入口已经落地（T-B31）：`Decoder::open_fd(fd, display_name)` 的默认实现返回 `NotSupported`——只能按路径读的后端仍然是合法解码器，只是不能服务 SAF；`Player::open_fd` 与 `Player::open` 共用同一段设备格式协商、解码线程与位置上报，只在"怎么拿到字节"这一步分叉。FFmpeg 后端的做法是 `dup()` 一份描述符、包一个 32 KiB 的 `avio_alloc_context` 读/seek 回调、打上 `AVFMT_FLAG_CUSTOM_IO`，于是 `avformat_open_input()` 面对的就是一个普通的可 seek 字节流。两个必须记住的细节：`avio_alloc_context()` 不会替你设 `seekable`（要显式 `AVIO_SEEKABLE_NORMAL`，否则 demuxer 按不可 seek 的管道处理），读回调在 EOF 必须返回 `AVERROR_EOF` 而不是 0（返回 0 会让 `avformat_find_stream_info()` 无限重试）。**描述符的所有权归解码器**，调用方可以在 `open_fd` 返回后立刻关掉自己那份，两个生命周期不需要协商。
+
+播放层同样有一条平台分叉，而且它决定了整个 App 的骨架：**播放器不能住在界面里**。Windows 上这件事不明显（窗口就是进程的可视部分，关窗即退出是预期行为），Android 上则是硬约束——`ViewModel` 随 Activity 销毁，播放器住在里面意味着换 App、熄屏、划掉最近任务都会停播。所以 Android 端的播放器实际持有者是 `PlaybackService : MediaSessionService`，界面通过 `MediaController` 与它对话，`CorePlayer : SimpleBasePlayer` 把 Media3 的 play/pause/seek/位置转发给 `NativePlayer`。这带来三条必须遵守的推论：**① `getState()` 在主线程同步调用**，而引擎每个方法都排在它自己的单线程 executor 上，所以 `CorePlayer` 必须自己缓存状态，不能在里面阻塞等引擎；位置用 `PositionSupplier` 从锚点外推，否则进度只在状态失效时跳。**② 那个 50 ms ticker 不是性能优化而是引擎要求**——core 只有被 `poll()` 时才察觉「播放结束」，熄屏时同样得有人 poll，这就是前台服务保活的实质内容。**③ `availableCommands` 只能声明有 handler 的命令**，多写一个 Media3 就会派给默认空实现，界面以为成功而状态不变。
 
 扫描差异值得单独说一句：Windows 上 `track_files` 的增量判据（`size` + `mtime` + `fp_verified_at`，见 DATA_MODEL §2.5）在 Android 上**拿不到 mtime**，SAF 只给 `lastModified`（毫秒精度、可能为 0）。所以扫描器需要一个"平台能力"抽象：能力齐全时走增量，缺 mtime 时退化成"每次都读头尾算指纹"。这是实现细节，不影响数据模型——表结构两种平台共用，只是填充质量不同。
 
