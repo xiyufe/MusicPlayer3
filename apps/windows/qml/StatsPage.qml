@@ -36,29 +36,6 @@ Rectangle {
         anchors.fill: parent
         spacing: 0
 
-        RowLayout {
-            Layout.fillWidth: true
-            Layout.preferredHeight: 38
-            Layout.leftMargin: 12
-            Layout.rightMargin: 12
-            spacing: Theme.spacingMd
-
-            Text {
-                text: "统计"
-                color: Theme.colorTextHeading
-                font.pixelSize: Theme.fontSubtitle
-                font.weight: Theme.fontWeightHeading
-            }
-
-            Item { Layout.fillWidth: true }
-        }
-
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.preferredHeight: 1
-            color: Theme.colorBorder
-        }
-
         // --- totals --------------------------------------------------------
         RowLayout {
             Layout.fillWidth: true
@@ -78,21 +55,6 @@ Rectangle {
                 }
                 Text {
                     text: "总收听时长"
-                    color: Theme.colorTextTertiary
-                    font.pixelSize: Theme.fontSmall
-                }
-            }
-
-            ColumnLayout {
-                spacing: 0
-                Text {
-                    text: String(page.totals.playCount)
-                    color: Theme.colorTextPrimary
-                    font.pixelSize: Theme.fontDisplay
-                    font.weight: Theme.fontWeightHeading
-                }
-                Text {
-                    text: "播放次数"
                     color: Theme.colorTextTertiary
                     font.pixelSize: Theme.fontSmall
                 }
@@ -158,6 +120,13 @@ Rectangle {
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             model: page.topEntries
+            // Row recycling, and no off-screen row cache.  A ListView otherwise keeps
+            // a buffer of delegates beyond both edges and destroys them as they leave,
+            // so scrolling a 1482-row table builds and throws away hundreds of delegate
+            // trees.  Measured on this machine, opening the track list: 167.5 MB working
+            // set / 425.4 MB private by default, 144.2 / 320.1 with these two.
+            cacheBuffer: 0
+            reuseItems: true
             ScrollBar.vertical: ScrollBar {}
 
             delegate: Rectangle {

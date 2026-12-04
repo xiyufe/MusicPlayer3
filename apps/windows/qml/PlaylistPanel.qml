@@ -25,8 +25,24 @@ Rectangle {
     id: panel
 
     required property color accentColor
-    /// Reported back so the window can drop the sidebar when it gets too narrow.
-    signal closeRequested()
+
+    /// Opens the "new playlist" prompt.  The button that calls this now sits on
+    /// the rail next to the "playlists" row (`LibraryNav`); the prompt itself
+    /// stays here because renaming starts from a row in this panel and reuses it.
+    function openCreateDialog() {
+        nameDialog.openFor("create", -1, "")
+    }
+
+    /// Renaming and deleting a playlist act on a row, and the rows live on the
+    /// rail now (`LibraryNav`), so the rail's context menu forwards here rather
+    /// than this file growing a second list to hang a menu on.
+    function openRenameDialog(index, name) {
+        nameDialog.openFor("rename", index, name)
+    }
+
+    function openDeleteDialog(index, name) {
+        confirmDialog.openFor(index, name)
+    }
 
     // `playlists` is a context property, so QML is free to evaluate these
     // bindings before it exists (and again while the engine tears the scene
@@ -34,7 +50,9 @@ Rectangle {
     // "Cannot read property 'x' of null" -- eight times on every start, one per
     // binding below.  These mirrors treat a missing controller as "not loaded
     // yet", which is what it is: the list is simply empty for a frame.
-    readonly property var listModel: playlists ? playlists.playlists : null
+    //
+    // `playlists.playlists` is no longer read here: the rail lists the
+    // playlists now, so this panel only needs the selected list's entries.
     readonly property var itemModel: playlists ? playlists.items : null
     readonly property bool listAvailable: playlists ? playlists.available : false
     readonly property string listError: playlists ? playlists.lastError : ""
@@ -44,134 +62,63 @@ Rectangle {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 10
-        spacing: 8
+        spacing: 0
 
+        // The list of playlists is not repeated here.  The rail on the left is
+        // the place that picks one, and it lists every playlist anyway -- this
+        // panel used to show the same rows again in a box up to 180 px tall,
+        // which cost a quarter of the page to say what the rail already said.
+        //
+        // What is left is a title row shaped exactly like the toolbar of
+        // RecentPlays and StatsPage: same 38 px, same 12 px side margins, same
+        // type.  Those two pages have no padding of their own, so this panel
+        // must not add any either -- the 10 px it used to carry is what made
+        // its headings sit lower than theirs.
         RowLayout {
             Layout.fillWidth: true
-            spacing: 4
+            Layout.preferredHeight: 38
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            spacing: Theme.spacingMd
 
-            Label {
-                Layout.fillWidth: true
-                text: "播放列表"
+            Text {
+                text: panel.listName.length > 0
+                      ? panel.listName
+                      : "（未选择）"
                 color: Theme.colorTextHeading
                 font.pixelSize: Theme.fontSubtitle
-                font.weight: Font.DemiBold
+                font.weight: Theme.fontWeightHeading
+                elide: Text.ElideRight
             }
 
-            ToolButton {
-                text: "+"
-                font.pixelSize: Theme.fontTitleLarge
-                Material.foreground: panel.accentColor
-                ToolTip.visible: hovered
-                ToolTip.text: "新建播放列表"
-                onClicked: nameDialog.openFor("create", -1, "")
-            }
-
-            ToolButton {
-                text: "\u00D7"
-                font.pixelSize: Theme.fontTitleLarge
-                Material.foreground: Theme.colorTextTertiary
-                ToolTip.visible: hovered
-                ToolTip.text: "收起播放列表"
-                onClicked: panel.closeRequested()
-            }
-        }
-
-        ListView {
-            id: playlistList
-            Layout.fillWidth: true
-            Layout.preferredHeight: Math.max(90, Math.min(180, panel.height * 0.32))
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            model: panel.listModel
-
-            delegate: Item {
-                id: playlistRow
-                required property int index
-                required property string name
-                required property int count
-
-                width: playlistList.width
-                height: 36
-
-                Rectangle {
-                    anchors.fill: parent
-                    radius: Theme.radiusBase
-                    color: playlistList.currentIndex === playlistRow.index
-                           ? Theme.colorRowSelected
-                           : (playlistMouse.containsMouse
-                              ? Theme.colorBgElevated
-                              : "transparent")
-                }
-
-                Label {
-                    anchors.fill: parent
-                    anchors.leftMargin: 10
-                    anchors.rightMargin: 10
-                    verticalAlignment: Text.AlignVCenter
-                    text: playlistRow.name + "  (" + playlistRow.count + ")"
-                    color: Theme.colorTextPrimary
-                    font.pixelSize: Theme.fontBody
-                    elide: Text.ElideRight
-                }
-
-                MouseArea {
-                    id: playlistMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    acceptedButtons: Qt.LeftButton | Qt.RightButton
-                    onClicked: function (mouse) {
-                        playlists.selectPlaylist(playlistRow.index)
-                        if (mouse.button === Qt.RightButton)
-                            playlistMenu.popup()
-                    }
-                }
-
-                Menu {
-                    id: playlistMenu
-                    MenuItem {
-                        text: "重命名"
-                        onTriggered: nameDialog.openFor("rename", playlistRow.index,
-                                                        playlistRow.name)
-                    }
-                    MenuItem {
-                        text: "删除"
-                        onTriggered: confirmDialog.openFor(playlistRow.index, playlistRow.name)
-                    }
-                }
+            Item {
+                Layout.fillWidth: true
             }
         }
 
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: 1
-            color: Theme.colorBgElevated
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 4
-
-            Label {
-                Layout.fillWidth: true
-                text: panel.listName.length > 0
-                      ? panel.listName
-                      : "（未选择）"
-                color: Theme.colorTextSecondary
-                font.pixelSize: Theme.fontBody
-                font.weight: Font.DemiBold
-                elide: Text.ElideRight
-            }
+            color: Theme.colorBorder
         }
 
         ListView {
             id: itemList
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Layout.leftMargin: 4
+            Layout.rightMargin: 4
+            Layout.bottomMargin: 4
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             model: panel.itemModel
+            // Row recycling, and no off-screen row cache.  A ListView otherwise keeps
+            // a buffer of delegates beyond both edges and destroys them as they leave,
+            // so scrolling a 1482-row table builds and throws away hundreds of delegate
+            // trees.  Measured on this machine, opening the track list: 167.5 MB working
+            // set / 425.4 MB private by default, 144.2 / 320.1 with these two.
+            cacheBuffer: 0
+            reuseItems: true
 
             // Pending reorder.  -1 means no drag in progress.
             property int dragFrom: -1

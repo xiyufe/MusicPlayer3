@@ -117,3 +117,38 @@
 **影响**：仅限开发期。用户从正式安装目录运行时不触发（不在沙箱工作区内），会正常使用 AppData。因此不改代码、不调整回退逻辑——回退本身就是为「AppData 不可写」设计的正确行为，删掉它反而会让程序在真正不可写的环境下直接失败。
 
 **验证方法（复现）**：把同一个写探测程序分别复制到工作区内与工作区外运行，对比 `QTemporaryFile::open()` 的结果。工作区内返回 0 +「拒绝访问」，工作区外返回 1。
+
+---
+
+## 5. 内存占用：实测账本与三处已修的浪费
+
+**现象**：用户报「内存占用太大了」。满库（1482 首 + 400 条队列）启动后 working set 约 159 MB、private 约 331 MB，启动瞬间峰值 394 MB / private 697 MB。看起来比记事本大一个数量级。
+
+**先给结论**：**working set 159 MB 对 Qt Quick 桌面应用属正常量级**，不是缺陷。同一台机器、同一个 Qt、同样的 D3D11 后端，只放 Button/Switch/CheckBox/ProgressBar/Text 的纯 Qt 基线程序就要 **85.4 MB**（private 173.8，`QGuiApplication` 之后只有 23.3 MB，剩下 62 MB 全是场景与控件样式）。用户报的「太大」大约对应 private 或者启动峰值，那两个确实可以解释也可以压。
+
+**启动峰值不是稳态**：`WS=393.8 / private=697.2` 只出现在启动后一秒内，约 3 秒回落到 159.7。是分配峰值，不是常驻。
+
+**四项测试（用户 m09922 指定的顺序）**：
+
+| # | 测试 | 结果 |
+| --- | --- | --- |
+| 1 | `cacheBuffer: 0` + `reuseItems: true` | **降幅大，锁定 QML 视图层**：点开 1482 行曲目表，167.5/425.4 MB → **144.2/320.1 MB**，省 23 MB working set / 105 MB private |
+| 2 | `Image` 加 `sourceSize` | 全项目只有一处 `Image`（底栏 44×44 封面）。已加 `sourceSize`（2× 供高 DPI），但**降幅无法单独归因**——同一轮还改了 `cacheBuffer`，且封面只在换歌时解码 |
+| 3 | C++ 侧模型内存估算 | **模型不是问题**：`MP3_MEM_REPORT=1` 打印每 200 行约 117 KiB，1482 行约 **0.85 MB**，远低于 40 MB 阈值，**不需要惰性加载** |
+| 4 | 对象数与绑定数 | **没有对象泄漏**：整轮切七个页面，3 秒与 20 秒两次采样都是 **855 objects**，完全相同 |
+
+**三处真浪费，已修**：
+
+1. **`ListView` 默认的屏幕外缓冲**。每个 `ListView` 默认在两端之外保留一屏 delegate 并在离开时销毁，滚 1482 行等于反复建/扔几百棵 delegate 树。全部列表加 `cacheBuffer: 0` + `reuseItems: true`（`TrackTable`/`GroupTree`/`RecentPlays`/`StatsPage`/`QueuePanel`/`PlaylistPanel`×2/`LibraryNav`）。两个 `TreeView`（`LibraryNav` 文件夹树、`SettingsPage:355`）只加 `reuseItems: true`——**`TreeView` 是 `TableView` 的子类，有 `reuseItems` 但没有 `cacheBuffer`**（查 `QtQuick/plugins.qmltypes`：`QQuickItemView` 两个都有、`QQuickTableView` 只有 `reuseItems`）。
+
+2. **三个 `GroupTree` 实例同时存在**。`Main.qml` 原来写的是 `GroupTree { kind: 0 }` / `{ kind: 1 }` / `{ kind: 2 }` 三份，各自持有一份完整数据（艺术家列表、约 1400 个专辑/艺术家对、所有展开 map）。用户把三个视图都点过一遍之后，这三份副本常驻不回落——实测 145 → 225 MB。改为单个 `GroupTree { kind: Math.max(0, window.libraryView - 1) }`，`StackLayout` 的 `currentIndex` 改成 `=== 0 ? 0 : 1`（`GroupTree` 本来就有 `onKindChanged: reload()`）。
+
+3. **`Image` 缺 `sourceSize`**。`CoverProvider` 已把 pixmap 限到 512 px，但底栏那个 `Image` 只画 44 px，没有 `sourceSize` 时 512 px 的副本会一直驻留到换歌。
+
+**修复后**：启动 `WS=136.4 / private=263.6`；切过全部页面并静置后 `136.5 / 332.8`；连续三轮页面循环（标题→艺术家→专辑→艺术家专辑→标题）后静置 30 秒仍是 `136.6 / 335`。**working set 比修复前降约 23 MB，且不再出现「越用越大不回落」。** 切换瞬间仍会看到 255–412 MB 的采样，那是分配峰值，约 30 秒后回落到起点。
+
+**还想再压只有三条路，都属动结构，本轮没做**：①三个 `GroupTree` 的数据改按需分页；②`StackLayout` 里不活跃的页面真正销毁（现在靠 `SettingsPage` 的 `Loader{active:}` 已做，曲库页没有）；③换原生控件（`QTreeView`/`QListView` + `QQuickWidget`）——等于放弃 QML 的样式统一，与 ARCHITECTURE §9 的定案冲突。
+
+**测量注意**：`private bytes` 单次采样可摆动 ±40 MB，**不可作判据**；只有 working set 与 handles 稳定（见第 3 条末尾）。测页面前先用 `pin.ps1` 固定窗口位置，`click.ps1` 本身会让窗口移动，位置一变所有行坐标都失效。
+
+**复现手段**：`MP3_MEM_REPORT=1 ./build/bin/mp3_windows_app.exe` 会在启动 3 秒与 20 秒各打一次 `[objects] N objects` 与前十名类型计数，以及 `track model: N rows, ~K KiB`。

@@ -19,6 +19,10 @@
 #include "playlist_controller.h"
 #include "single_instance.h"
 
+#include <algorithm>
+#include <QHash>
+#include <QTimer>
+
 namespace {
 
 // The font engine switch.  Qt's Windows platform plugin defaults to
@@ -81,6 +85,43 @@ void configure_font_engine()
     qputenv("QT_QPA_PLATFORM",
             platform.isEmpty() ? QByteArray("windows:") + suffix
                                : platform + ':' + suffix);
+}
+
+/// Dump how many QObjects of each class the loaded scene holds, and the total.
+///
+/// Answers "is something being created twice, or never destroyed" without a
+/// profiler: the number for a class should be stable and small.  Gated by
+/// MP3_MEM_REPORT because walking the whole object tree is not something to do
+/// in a release run.
+void dump_object_counts(QObject* root, const char* when)
+{
+    if (!qEnvironmentVariableIsSet("MP3_MEM_REPORT") || root == nullptr) return;
+
+    QHash<QByteArray, int> counts;
+    int total = 0;
+
+    // Iterative walk: three levels of QML pages are deep enough that a recursive
+    // lambda is fine, but the stack here is small and QML trees can be wide.
+    QList<QObject*> stack{root};
+    while (!stack.isEmpty()) {
+        QObject* node = stack.takeLast();
+        ++total;
+        counts[node->metaObject()->className()] += 1;
+        const QObjectList kids = node->children();
+        for (QObject* kid : kids) stack.append(kid);
+    }
+
+    qInfo("[objects] %s: %d objects", when, total);
+    QList<QPair<int, QByteArray>> ranked;
+    ranked.reserve(counts.size());
+    for (auto it = counts.constBegin(); it != counts.constEnd(); ++it) {
+        ranked.append({it.value(), it.key()});
+    }
+    std::sort(ranked.begin(), ranked.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (int i = 0; i < ranked.size() && i < 12; ++i) {
+        qInfo("[objects]   %5d  %s", ranked[i].first, ranked[i].second.constData());
+    }
 }
 
 }  // namespace
@@ -158,6 +199,16 @@ int main(int argc, char* argv[])
 
     if (engine.rootObjects().isEmpty()) {
         return -1;
+    }
+
+    // Two samples: one after the first paint, one after the user has had time to
+    // move around.  A class that keeps growing between them is the leak.
+    if (qEnvironmentVariableIsSet("MP3_MEM_REPORT")) {
+        QObject* root_object = engine.rootObjects().constFirst();
+        QTimer::singleShot(3000, root_object,
+                           [root_object] { dump_object_counts(root_object, "after 3s"); });
+        QTimer::singleShot(20000, root_object,
+                           [root_object] { dump_object_counts(root_object, "after 20s"); });
     }
 
     // The single-instance guard needs a handle to raise when a later launch asks

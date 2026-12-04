@@ -179,7 +179,16 @@ public:
     [[nodiscard]] const std::vector<TrackInfo>& rows() const { return rows_; }
     [[nodiscard]] int total() const { return total_; }
 
+    /// Rough resident size of the rows this model holds, in bytes.  Counts the
+    /// string bodies plus the vector, so it answers "is the model itself the
+    /// memory problem" without a profiler.  Printed by the controller when asked.
+    [[nodiscard]] qint64 estimated_bytes() const;
+
 private:
+    /// Log the model's own footprint when MP3_MEM_REPORT is set in the
+    /// environment.  Debug aid only; never changes what the model contains.
+    void report_size() const;
+
     std::vector<TrackInfo> rows_;
     int total_ = 0;
 };
@@ -308,10 +317,23 @@ public:
     /// One album's tracks in disc/track order, as
     /// `[{id, title, durationText, path, missing, no}]`.
     ///
+    /// `artistId` narrows it to one performer and is what the "artist albums"
+    /// view passes: a compilation is listed once per performer there, and
+    /// expanding one of those rows must show that performer's tracks only.
+    /// Pass 0 for "the whole album".
+    ///
     /// Ordered here rather than by `TrackSort`: the table's sort list is a UI
     /// contract in docs/UI.md and "track number" is not one of its columns, but
     /// an album expanded in a tree has to read 1, 2, 3.
-    Q_INVOKABLE QVariantList albumTracks(qint64 albumId);
+    Q_INVOKABLE QVariantList albumTracks(qint64 albumId, qint64 artistId);
+
+    /// Every track by one artist, in album then disc/track order, as
+    /// `[{id, title, durationText, path, missing, no}]`.
+    ///
+    /// The artist view has no album level (docs/UI.md): expanding an artist
+    /// lists their songs, and the album name is a column on each row rather
+    /// than a row of its own.
+    Q_INVOKABLE QVariantList artistTracks(qint64 artistId);
 
     Q_INVOKABLE void setSort(int column, bool ascending);
     Q_INVOKABLE void toggleSort(int column);
@@ -334,6 +356,13 @@ public:
     /// and the deletion is recorded so the next scan does not re-add them.
     /// Returns how many tracks were removed.
     Q_INVOKABLE int deleteTracks(const QVariantList& rows);
+
+    /// Same removal, addressed by track id instead of by row index.
+    ///
+    /// The tree rows are not in `trackModel` -- they come from their own
+    /// queries -- so an index into the table means nothing there.  Ids are the
+    /// one handle both views share.  Returns how many tracks were removed.
+    Q_INVOKABLE int deleteTrackIds(const QVariantList& ids);
 
     /// Empty the library (T-C16): every track, artist and album row goes, the
     /// audio files stay.  Folder choices, playlists, the queue, the ratings and
@@ -367,6 +396,10 @@ private:
     void setLastError(const QString& message);
     void publishProgress(const class ScanProgress& progress);
     void refreshTracks();
+    /// Shared tail of deleteTracks()/deleteTrackIds(): drop the rows, then the
+    /// files if the setting says so, then re-query.
+    int removeTracksById(const std::vector<std::int64_t>& ids,
+                         const std::vector<QString>& files);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

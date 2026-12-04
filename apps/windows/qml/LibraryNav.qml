@@ -30,12 +30,23 @@ Rectangle {
 
     signal pageSelected(int page)
     signal settingsRequested()
+    /// "New playlist" lives on the rail now, but the prompt that asks for a name
+    /// is defined in PlaylistPanel (renaming reuses it).  The window forwards.
+    signal createPlaylistRequested()
+    /// Renaming and deleting belong to the prompt that owns the name field, and
+    /// that prompt lives in PlaylistPanel next to the entries view.  The rail
+    /// owns the rows, so it reports the intent and the window forwards it.
+    signal renamePlaylistRequested(int index, string name)
+    signal deletePlaylistRequested(int index, string name)
     /// Artists, albums and artist albums do not open a list in this rail: they
     /// open a tree in the wide column.  The argument is the GroupKind to show,
     /// or -1 to go back to the plain track table (title, rating, folders).
     signal browseRequested(int kind)
 
-    width: 232
+    /// Fallback only: Main.qml binds this to the user's saved width, which the
+    /// splitter at the right edge changes.  200 fits the longest category label
+    /// plus the indent of a drilled-in group without leaving a gap.
+    width: 200
     color: Theme.colorBgBase
     border.color: Theme.colorBorder
     border.width: 1
@@ -46,10 +57,26 @@ Rectangle {
     // one that is 2 px tighter per row.
     readonly property int rowHeight: 30
 
+    /// Pseudo-category for the playlist drill-in.  The playlist list is shown in
+    /// the same greedy top region as genres and years rather than as a section
+    /// that grows the rail from the bottom: a section that grows changes the
+    /// position of everything below it, so the rows the hand learned move while
+    /// the user is reaching for them.  Eight is one past `categories` (0-7), so
+    /// it can never collide with a real category index.
+    readonly property int playlistCategory: 8
+
+    /// What the drill-in header says.  Real categories carry their own name;
+    /// the playlist drill-in is not in `categories`, so it names itself.
+    function categoryTitle() {
+        if (nav.category < 0) return ""
+        if (nav.category === nav.playlistCategory) return "播放列表"
+        return nav.categories[nav.category].name
+    }
+
     /// The group kind a category index lists in this rail, or -1 when the
     /// category does not list here at all.  Only genres and years drill into a
-    /// group list: artists and albums have too many rows to read in 232 px and
-    /// open as a tree in the wide column instead (see `browseRequested`).
+    /// group list: artists and albums have too many rows to read in a 200 px
+    /// rail and open as a tree in the wide column instead (see `browseRequested`).
     function groupKindOf(index) {
         if (index === 5) return 3  // genres
         if (index === 6) return 4  // years
@@ -151,7 +178,7 @@ Rectangle {
 
                 Text {
                     Layout.fillWidth: true
-                    text: nav.category >= 0 ? nav.categories[nav.category].name : ""
+                    text: nav.categoryTitle()
                     color: Theme.colorTextHeading
                     font.pixelSize: Theme.fontBody
                     font.weight: Font.Medium
@@ -258,6 +285,11 @@ Rectangle {
                 visible: nav.category === 0
                 boundsBehavior: Flickable.StopAtBounds
                 model: nav.category === 0 ? library.folders : null
+                // TreeView is a TableView underneath, which reuses rows from a
+                // pool rather than rebuilding a delegate per node; without this
+                // every expand/collapse throws its subtree away and allocates a
+                // new one.  TableView has no `cacheBuffer`, only `reuseItems`.
+                reuseItems: true
                 ScrollBar.vertical: ScrollBar {}
 
                 delegate: TreeViewDelegate {
@@ -307,6 +339,100 @@ Rectangle {
                 }
             }
 
+            // The playlists the user built, shown as a drill-in exactly like
+            // genres and years: the categories stay put, the back arrow returns
+            // to them, and the list scrolls inside the region that already
+            // scrolls.  It used to hang above the "播放列表" row and grow
+            // upward, which kept the page rows fixed but put a second scrolling
+            // area in the rail and made that row mean two things at once.
+            ListView {
+                id: playlistList
+                anchors.fill: parent
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                visible: nav.category === nav.playlistCategory
+                model: visible ? playlists.playlists : null
+
+                delegate: Item {
+                    id: playlistRow
+                    required property int index
+                    required property string name
+                    required property int count
+
+                    width: playlistList.width
+                    height: nav.rowHeight
+
+                    Rectangle {
+                        anchors.fill: parent
+                        color: playlists.currentIndex === playlistRow.index
+                               ? Theme.colorRowSelected
+                               : (playlistMouse.containsMouse
+                                  ? Theme.colorBgElevated
+                                  : "transparent")
+                    }
+
+                    Text {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 10
+                        verticalAlignment: Text.AlignVCenter
+                        text: playlistRow.name + "  (" + playlistRow.count + ")"
+                        color: playlists.currentIndex === playlistRow.index
+                               ? Theme.colorTextPrimary
+                               : Theme.colorTextSecondary
+                        font.pixelSize: Theme.fontBody
+                        elide: Text.ElideRight
+                    }
+
+                    MouseArea {
+                        id: playlistMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                        onClicked: function (mouse) {
+                            playlists.selectPlaylist(playlistRow.index)
+                            if (mouse.button === Qt.RightButton)
+                                playlistRowMenu.popup()
+                        }
+                    }
+
+                    // Renaming and deleting live here rather than on the page to
+                    // the right: that page no longer lists the playlists, and a
+                    // menu has to hang on the row that names the thing it acts
+                    // on.  The prompt itself stays in PlaylistPanel, which owns
+                    // the name field and reuses it for both actions.
+                    Menu {
+                        id: playlistRowMenu
+
+                        MenuItem {
+                            text: "重命名"
+                            onTriggered: nav.renamePlaylistRequested(playlistRow.index,
+                                                                     playlistRow.name)
+                        }
+
+                        MenuItem {
+                            text: "删除"
+                            onTriggered: nav.deletePlaylistRequested(playlistRow.index,
+                                                                     playlistRow.name)
+                        }
+                    }
+                }
+
+                Label {
+                    anchors.centerIn: parent
+                    width: parent.width - 24
+                    visible: nav.category === nav.playlistCategory
+                             && playlists.playlists
+                             && playlists.playlists.count === 0
+                    text: "还没有播放列表
+点右栏的「+」新建一个"
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    color: Theme.colorTextTertiary
+                    font.pixelSize: Theme.fontSmall
+                }
+            }
+
             // The rating entry opens a single ordered view, so it has no list of
             // its own; this hint is what makes the empty section look intended
             // rather than broken.
@@ -329,72 +455,52 @@ Rectangle {
             color: Theme.colorBorder
         }
 
-        // --- Playlists, stacked upward from the page rows --------------------
-        // The entries hang directly above the "播放列表" row and grow towards the
-        // divider, so adding a playlist never pushes the page rows or the
-        // settings row down: the fixed half of the rail is what the hand learns.
-        // Bottom-to-top because the newest playlist is the one nearest the row
-        // that opens it.
-        ListView {
-            id: playlistRail
-            Layout.fillWidth: true
-            Layout.preferredHeight: Math.min(contentHeight, nav.height * 0.35)
-            visible: Layout.preferredHeight > 0
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            verticalLayoutDirection: ListView.BottomToTop
-            model: playlists.playlists
-
-            delegate: Item {
-                id: railRow
-                required property int index
-                required property string name
-                required property int count
-
-                width: playlistRail.width
-                height: nav.rowHeight
-
-                Rectangle {
-                    anchors.fill: parent
-                    radius: Theme.radiusBase
-                    color: playlists.currentIndex === railRow.index
-                           ? Theme.colorRowSelected
-                           : (railMouse.containsMouse ? Theme.colorBgElevated : "transparent")
-                }
-
-                Text {
-                    anchors.fill: parent
-                    anchors.leftMargin: 12
-                    anchors.rightMargin: 8
-                    verticalAlignment: Text.AlignVCenter
-                    text: railRow.name + "  (" + railRow.count + ")"
-                    color: Theme.colorTextSecondary
-                    font.pixelSize: Theme.fontBody
-                    elide: Text.ElideRight
-                }
-
-                MouseArea {
-                    id: railMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    onClicked: {
-                        playlists.selectPlaylist(railRow.index)
-                        nav.pageSelected(1)
-                    }
-                }
-            }
-        }
-
         // --- Pages: fixed, never scrolled, always reachable ------------------
+        // The playlist row is the one page row that also opens a list: it
+        // drills in like a category so the playlists can be picked without
+        // leaving the rail, then shows its panel on the right.  The other three
+        // are single views with nothing to pick from.
+        //
+        // The playlist row carries the "new playlist" button on its right.  The
+        // page these rows open has no title bar of its own any more, so the one
+        // button that used to live there -- and which the page cannot do without
+        // -- moved here, next to the list it adds to.  The other three pages have
+        // nothing to create and get no button, which is also why this is a row
+        // per page rather than one shared delegate.
         Repeater {
             model: nav.pages
-            delegate: NavRow {
+            delegate: RowLayout {
                 required property var model
                 Layout.fillWidth: true
-                text: model.name
-                glyph: model.glyph
-                current: nav.currentPage === model.page
-                onClicked: nav.pageSelected(model.page)
+                spacing: 0
+
+                NavRow {
+                    Layout.fillWidth: true
+                    text: model.name
+                    glyph: model.glyph
+                    current: nav.currentPage === model.page
+                    onClicked: nav.pagePicked(model.page)
+                }
+
+                ToolButton {
+                    visible: model.page === 1
+                    implicitWidth: visible ? 28 : 0
+                    implicitHeight: nav.rowHeight
+                    padding: 0
+                    text: "+"
+                    font.pixelSize: Theme.fontSubtitle
+                    Material.foreground: hovered ? Theme.accent
+                                                 : Theme.colorTextTertiary
+                    ToolTip.visible: hovered
+                    ToolTip.text: "新建播放列表"
+                    onClicked: {
+                        // Drill in first: the new list is selected by the
+                        // controller, and seeing it appear is the confirmation
+                        // that it was created at all.
+                        nav.pagePicked(1)
+                        nav.createPlaylistRequested()
+                    }
+                }
             }
         }
 
@@ -431,6 +537,11 @@ Rectangle {
         {name: "最近播放", glyph: "\u25F7", page: 3},
         {name: "统计", glyph: "\u25A6", page: 4}
     ]
+
+    function pagePicked(page) {
+        if (page === 1) nav.category = nav.playlistCategory
+        nav.pageSelected(page)
+    }
 
     function categoryPicked(index) {
         // Title and rating are sortings of the whole library rather than lists

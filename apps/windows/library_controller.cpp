@@ -489,6 +489,7 @@ void LibraryTrackModel::reset(std::vector<TrackInfo> rows, int total)
     rows_ = std::move(rows);
     total_ = total;
     endResetModel();
+    report_size();
 }
 
 void LibraryTrackModel::append(std::vector<TrackInfo> rows, int total)
@@ -503,6 +504,34 @@ void LibraryTrackModel::append(std::vector<TrackInfo> rows, int total)
                  std::make_move_iterator(rows.end()));
     total_ = total;
     endInsertRows();
+    report_size();
+}
+
+qint64 LibraryTrackModel::estimated_bytes() const
+{
+    // std::string objects are counted at sizeof(std::string) by the vector; the
+    // characters they point at live on the heap and are counted separately.
+    // Anything that holds a std::vector or a container itself (the paths, the
+    // artwork) is not in TrackInfo and not counted here.
+    qint64 bytes = static_cast<qint64>(rows_.capacity() * sizeof(TrackInfo));
+    for (const TrackInfo& row : rows_) {
+        bytes += static_cast<qint64>(row.fingerprint.size() + row.title.size()
+                                     + row.artist.size() + row.album.size()
+                                     + row.path.size() + row.work_key.size()
+                                     + row.genre.size() + row.codec.size());
+    }
+    return bytes;
+}
+
+void LibraryTrackModel::report_size() const
+{
+    // Off by default: a table that logs on every filter change is noise in a
+    // release build.  Run with MP3_MEM_REPORT=1 to answer "is the model itself
+    // the memory problem", which is the question a profiler answers more slowly.
+    if (!qEnvironmentVariableIsSet("MP3_MEM_REPORT")) return;
+    qInfo("track model: %lld rows, ~%lld KiB of strings and rows",
+          static_cast<long long>(rows_.size()),
+          static_cast<long long>(estimated_bytes() / 1024));
 }
 
 // ---------------------------------------------------------------------------
@@ -975,6 +1004,7 @@ QVariantList LibraryController::browseGroups(int kind)
         map.insert(QStringLiteral("id"), QVariant::fromValue<qint64>(group.id));
         map.insert(QStringLiteral("name"), QString::fromStdString(group.name));
         map.insert(QStringLiteral("detail"), QString::fromStdString(group.detail));
+        map.insert(QStringLiteral("detailId"), QVariant::fromValue<qint64>(group.detail_id));
         map.insert(QStringLiteral("count"), group.track_count);
         out.push_back(map);
     }
@@ -1205,7 +1235,35 @@ int LibraryController::deleteTracks(const QVariantList& rows)
         if (!track.path.empty()) files.push_back(QString::fromStdString(track.path));
     }
     if (ids.empty()) return 0;
+    return removeTracksById(ids, files);
+}
 
+int LibraryController::deleteTrackIds(const QVariantList& rows)
+{
+    if (!impl_->library || !impl_->library->is_open()) return 0;
+
+    std::vector<std::int64_t> ids;
+    std::vector<QString> files;
+    ids.reserve(rows.size());
+    for (const QVariant& value : rows) {
+        const qint64 id = value.toLongLong();
+        if (id <= 0) continue;
+        ids.push_back(static_cast<std::int64_t>(id));
+        // The file path is only needed when the setting asks for it, and the
+        // caller already has it -- but reading it here keeps one code path.
+        TrackInfo track;
+        if (impl_->delete_files_on_removal
+            && impl_->library->load_track(id, track).ok() && !track.path.empty()) {
+            files.push_back(QString::fromStdString(track.path));
+        }
+    }
+    if (ids.empty()) return 0;
+    return removeTracksById(ids, files);
+}
+
+int LibraryController::removeTracksById(const std::vector<std::int64_t>& ids,
+                                        const std::vector<QString>& files)
+{
     int removed = 0;
     const Status status = impl_->library->delete_tracks(ids, removed);
     if (!status.ok()) {
@@ -1259,7 +1317,30 @@ int LibraryController::clearLibrary()
     return removed;
 }
 
-QVariantList LibraryController::albumTracks(qint64 albumId)
+namespace {
+
+/// One tree row for a track: the fields GroupTree paints.  Shared by
+/// albumTracks() and artistTracks() so the two cannot drift apart.
+QVariantMap track_tree_row(const TrackInfo& track)
+{
+    QVariantMap map;
+    map.insert(QStringLiteral("id"), QVariant::fromValue<qint64>(track.id));
+    map.insert(QStringLiteral("title"), QString::fromStdString(track.title));
+    const int seconds = static_cast<int>(track.duration_ms / 1000);
+    map.insert(QStringLiteral("durationText"),
+               QStringLiteral("%1:%2")
+                   .arg(seconds / 60)
+                   .arg(seconds % 60, 2, 10, QLatin1Char('0')));
+    map.insert(QStringLiteral("path"), QString::fromStdString(track.path));
+    map.insert(QStringLiteral("missing"), !track.has_local_file);
+    map.insert(QStringLiteral("no"), track.track_no);
+    map.insert(QStringLiteral("album"), QString::fromStdString(track.album));
+    return map;
+}
+
+}  // namespace
+
+QVariantList LibraryController::albumTracks(qint64 albumId, qint64 artistId)
 {
     QVariantList out;
     if (!impl_->library || !impl_->library->is_open()) return out;
@@ -1271,8 +1352,9 @@ QVariantList LibraryController::albumTracks(qint64 albumId)
     // sorted by disc/track here because TrackSort has no such column -- it
     // enumerates the table's sortable headers, and "track number" is not one.
     TrackQuery query;
-    query.filter = TrackFilter::Album;
+    query.filter = artistId > 0 ? TrackFilter::AlbumArtist : TrackFilter::Album;
     query.album_id = albumId;
+    query.artist_id = artistId;
     query.sort = TrackSort::Title;
     query.ascending = true;
     query.offset = 0;
@@ -1294,20 +1376,46 @@ QVariantList LibraryController::albumTracks(qint64 albumId)
     });
 
     out.reserve(static_cast<qsizetype>(rows.size()));
-    for (const TrackInfo& track : rows) {
-        QVariantMap map;
-        map.insert(QStringLiteral("id"), QVariant::fromValue<qint64>(track.id));
-        map.insert(QStringLiteral("title"), QString::fromStdString(track.title));
-        const int seconds = static_cast<int>(track.duration_ms / 1000);
-        map.insert(QStringLiteral("durationText"),
-                   QStringLiteral("%1:%2")
-                       .arg(seconds / 60)
-                       .arg(seconds % 60, 2, 10, QLatin1Char('0')));
-        map.insert(QStringLiteral("path"), QString::fromStdString(track.path));
-        map.insert(QStringLiteral("missing"), !track.has_local_file);
-        map.insert(QStringLiteral("no"), track.track_no);
-        out.push_back(map);
+    for (const TrackInfo& track : rows) out.push_back(track_tree_row(track));
+    return out;
+}
+
+QVariantList LibraryController::artistTracks(qint64 artistId)
+{
+    QVariantList out;
+    if (!impl_->library || !impl_->library->is_open()) return out;
+    if (artistId <= 0) return out;
+
+    // The artist view lists their whole output at once, so the limit is sized
+    // for a discography rather than a release.  Ordering is album, disc, track:
+    // read as a shelf it makes sense, and reading one artist's songs is exactly
+    // when that order is wanted.
+    TrackQuery query;
+    query.filter = TrackFilter::Artist;
+    query.artist_id = artistId;
+    query.sort = TrackSort::Title;
+    query.ascending = true;
+    query.offset = 0;
+    query.limit = 5000;
+    query.only_present = true;
+
+    std::vector<TrackInfo> rows;
+    int total = 0;
+    const Status status = impl_->library->query_tracks(query, rows, total);
+    if (!status.ok()) {
+        setLastError(tr("读取艺术家曲目失败：%1").arg(QString::fromStdString(status.describe())));
+        return out;
     }
+
+    std::sort(rows.begin(), rows.end(), [](const TrackInfo& a, const TrackInfo& b) {
+        if (a.album != b.album) return a.album < b.album;
+        if (a.disc_no != b.disc_no) return a.disc_no < b.disc_no;
+        if (a.track_no != b.track_no) return a.track_no < b.track_no;
+        return a.title < b.title;
+    });
+
+    out.reserve(static_cast<qsizetype>(rows.size()));
+    for (const TrackInfo& track : rows) out.push_back(track_tree_row(track));
     return out;
 }
 

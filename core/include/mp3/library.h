@@ -98,6 +98,12 @@ struct LibraryGroup {
     std::string name;
     std::string detail;
     int track_count = 0;
+
+    /// The row id `detail` names, when there is one.  Only GroupKind::ArtistAlbum
+    /// fills it: there `detail` is the performing artist and `id` is the album,
+    /// and expanding a pair has to filter by *both*, or a compilation would show
+    /// every collaborator's tracks under every collaborator.
+    std::int64_t detail_id = 0;
 };
 
 /// Which browse list to build.  These are the left rail's entries in
@@ -133,6 +139,11 @@ enum class TrackFilter : std::int32_t {
     Year = 4,
     Folder = 5,
     Search = 6,
+    /// One album as performed by one artist.  A compilation holds several
+    /// artists under one album id, and the "artist albums" view lists it once
+    /// per performer, so expanding one of those rows must not show the other
+    /// performers' tracks.
+    AlbumArtist = 7,
 };
 
 /// A paged track query.  `offset`/`limit` are the cursor pagination from
@@ -142,8 +153,8 @@ enum class TrackFilter : std::int32_t {
 struct TrackQuery {
     TrackFilter filter = TrackFilter::All;
 
-    std::int64_t artist_id = 0;  ///< TrackFilter::Artist
-    std::int64_t album_id = 0;   ///< TrackFilter::Album
+    std::int64_t artist_id = 0;  ///< TrackFilter::Artist, and AlbumArtist
+    std::int64_t album_id = 0;   ///< TrackFilter::Album, and AlbumArtist
     std::string genre;           ///< TrackFilter::Genre
     int year = 0;                ///< TrackFilter::Year
     std::string folder;          ///< TrackFilter::Folder, matches this prefix

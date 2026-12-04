@@ -102,6 +102,13 @@ Rectangle {
                 // Crop rather than letterbox: covers are square in practice and a
                 // filled square reads better than a floating letterboxed image.
                 fillMode: Image.PreserveAspectCrop
+                // The provider hands over a pixmap already capped at 512 px, but
+                // this Image paints it into 44 px.  Without sourceSize the full
+                // 512 px copy is kept resident for the running track; with it the
+                // decoder produces the size actually drawn (2x for the high-DPI
+                // screen) and the large copy is never held.
+                sourceSize.width: parent.width * 2
+                sourceSize.height: parent.height * 2
                 visible: status === Image.Ready
                 // The provider decodes from an in-memory buffer already capped at
                 // 512 px, so there is no I/O to hide.

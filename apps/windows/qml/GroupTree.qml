@@ -3,20 +3,30 @@
 //
 // GroupTree: the wide column's browser for artists and albums.
 //
-// These three categories used to be lists in the 232 px rail, which is a bad
+// These three categories used to be lists in the 200 px rail, which is a bad
 // place to read a thousand albums.  Here the same data opens as a tree with the
-// tracks as its last level, so "artist -> album -> song" is one continuous
-// gesture instead of three page switches.
+// tracks as its last level.
 //
-// The rows are plain maps rather than an QAbstractItemModel: the tree is
-// rebuilt on every expand, has at most three levels, and a model would need a
-// role name per level plus a proxy to keep the levels in sync for no gain.
+// There are exactly two levels in every view: rows on top, tracks underneath.
+// An earlier version nested albums under artists too, which meant an artist
+// opened to a list of albums and only then to songs -- three clicks to reach
+// one song, and the middle level was almost always a single row.  The album is
+// now a column on the track row instead of a level, and the "artist albums"
+// view is one flat list of `Artist · Album` rows rather than a tree, because
+// the pairs are peers, not parents.
+//
+// The rows live in a ListModel rather than in a JavaScript array, and expanding
+// a row inserts into it instead of replacing it.  A replaced array makes the
+// ListView destroy every delegate and build them all again, which is visible as
+// a flash even when the scroll position is restored in the same frame; an
+// insert touches only the rows that actually appeared.  The cost of a ListModel
+// is that every append must carry the same set of roles, which is why
+// `rowObject()` builds them in one place.
 //
 // Album rows carry their artist in `detail` because that is how core groups
-// them (GroupKind::ArtistAlbum is one row per album/artist pair).  Grouping by
-// `detail` here is what puts an artist heading above their albums, and it means
-// "artist" and "artist albums" only differ in where the top level comes from:
-// the artist list, or the pairs themselves.
+// them (GroupKind::ArtistAlbum is one row per album/artist pair).  `detailId` is
+// the artist's id, and both are needed to expand a pair: an album id alone
+// would merge every collaborator on a compilation into one set of tracks.
 
 import QtQuick
 import QtQuick.Controls.Material
@@ -28,160 +38,188 @@ Rectangle {
     /// GroupKind: 0 = artist, 1 = album, 2 = artist + album.  Set by the rail.
     property int kind: 0
 
-    /// Flat rows the ListView paints.  type: 0 = artist, 1 = album, 2 = track.
-    property var entries: []
-    /// Level-one rows: artists for kind 0 and 2, albums for kind 1.
+    /// Level-one rows, unfiltered: artists for kind 0, album (or album/artist)
+    /// rows for kinds 1 and 2.
     property var topRows: []
-    /// Artist name -> [album rows], built from the artist/album pairs.
-    property var albumsByArtist: ({})
-    property var expandedArtists: ({})
-    property var expandedAlbums: ({})
-    /// album id -> track rows, filled the first time an album is opened.
-    property var albumCache: ({})
+    /// The subset of `topRows` the search box admits.  Searching filters these
+    /// rows only: a track is shown because its artist or album was asked for,
+    /// never on its own title, which is why typing a song name finds nothing.
+    property var visibleTopRows: []
+
+    property var expandedRows: ({})
+    /// cache key -> track rows, filled the first time a row is opened.
+    property var trackCache: ({})
+    /// The track the context menu applies to, or null.
+    property var contextTrack: null
+
+    property string searchText: ""
 
     readonly property int rowHeight: 26
 
     color: Theme.colorBgBase
+
+    // --- Rows ---------------------------------------------------------------
+
+    // Every role present on every row, in one place: a ListModel infers its
+    // roles from the first append and a later row with a different shape is an
+    // error, not a default.
+    //
+    // `trackId` rather than `id`: a role named `id` collides with QML's own id
+    // attribute in the delegate's required-property list.
+    ListModel { id: rowModel }
+
+    function rowObject(type, trackId, name, detail, count, depth, key,
+                       trackIndex, durationText, missing, path) {
+        return {
+            type: type,
+            trackId: trackId,
+            name: name,
+            detail: detail,
+            count: count,
+            depth: depth,
+            key: key,
+            trackIndex: trackIndex,
+            durationText: durationText,
+            missing: missing,
+            path: path
+        }
+    }
+
+    function topRowObject(top) {
+        const key = tree.rowKey(top)
+        return tree.rowObject(0, top.id, tree.topLabel(top), "", top.count, 0, key, -1, "",
+                              false, "")
+    }
+
+    function trackRowObject(top, track, index) {
+        const key = tree.rowKey(top)
+        return tree.rowObject(2, track.id, track.title,
+                              tree.kind === 0 ? track.album : "", 0, 1, key, index,
+                              track.durationText, track.missing === true, track.path)
+    }
 
     // --- Data ---------------------------------------------------------------
 
     /// Re-read everything and repaint.  Called when the rail picks a category,
     /// after a scan, and after a deletion.
     function reload() {
-        tree.expandedArtists = ({})
-        tree.expandedAlbums = ({})
-        tree.albumCache = ({})
-
-        if (tree.kind === 1 || tree.kind === 2) {
-            // Both flat views are album rows that open onto their own tracks.
-            // They differ in what the list is keyed on: "albums" is one row per
-            // album (two artists sharing an album share a row, and the artist
-            // column shows the album artist), while "artist albums" is one row
-            // per (album, performing artist) pair, so the same album can appear
-            // under two artists with the two halves of a compilation on each.
-            tree.topRows = library.browseGroups(tree.kind)
-            tree.albumsByArtist = ({})
-            tree.rebuild()
-            return
-        }
-
-        // Both artist views need the pairs: they are the albums under each
-        // artist.  Grouping here rather than in core keeps the "one row per
-        // (album, artist) pair" query reusable for both views.
-        const pairs = library.browseGroups(2)
-        const byArtist = ({})
-        const order = []
-        for (let i = 0; i < pairs.length; ++i) {
-            const pair = pairs[i]
-            const key = pair.detail
-            if (!byArtist[key]) {
-                byArtist[key] = {name: key, count: 0, albums: []}
-                order.push(key)
-            }
-            byArtist[key].albums.push({id: pair.id, name: pair.name, detail: "", count: pair.count})
-            byArtist[key].count += pair.count
-        }
-        tree.albumsByArtist = byArtist
-
-        const rows = []
-        if (tree.kind === 2) {
-            // The pairs already are the top level; their order is artist then
-            // album, so walking `order` gives the artist order for free.
-            for (let i = 0; i < order.length; ++i) {
-                const key = order[i]
-                rows.push({id: 0, name: key, detail: "", count: byArtist[key].count})
-            }
-        } else {
-            // The artist list is authoritative: it includes artists whose tracks
-            // have no album, and its order is the pinyin order core documents.
-            const artists = library.browseGroups(0)
-            for (let i = 0; i < artists.length; ++i) {
-                rows.push({id: artists[i].id, name: artists[i].name, detail: "",
-                           count: artists[i].count})
-            }
-        }
-        tree.topRows = rows
-        tree.rebuild()
+        tree.expandedRows = ({})
+        tree.trackCache = ({})
+        tree.topRows = library.browseGroups(tree.kind)
+        tree.visibleTopRows = tree.filterRows(tree.topRows)
+        tree.rebuildAll()
     }
 
-    /// Flatten the expanded state into the row list the view paints.
-    function rebuild() {
+    /// Rows the search admits.  A row matches on its name, and for an
+    /// `Artist · Album` row also on the artist half, since that is the part the
+    /// eye scans first in that view.
+    function filterRows(rows) {
+        if (tree.searchText.length === 0) return rows
+        const needle = tree.searchText.toLowerCase()
         const out = []
-        for (let i = 0; i < tree.topRows.length; ++i) {
-            const top = tree.topRows[i]
-            if (tree.kind === 1 || tree.kind === 2) {
-                // `detail` is the performing artist for the pair list and the
-                // album artist for the album list, so the delegate can put it
-                // beside the album name in the one view and leave it out in the
-                // other without another query.
-                out.push({type: 1, id: top.id, name: top.name, detail: top.detail,
-                          count: top.count, depth: 0, albumId: top.id})
-                if (tree.expandedAlbums[top.id]) {
-                    tree.appendTracks(out, top.id, 1)
-                }
-                continue
-            }
-            out.push({type: 0, id: top.id, name: top.name, detail: "",
-                      count: top.count, depth: 0, key: top.name})
-            if (!tree.expandedArtists[top.name]) continue
-            const entry = tree.albumsByArtist[top.name]
-            if (!entry) continue
-            for (let j = 0; j < entry.albums.length; ++j) {
-                const album = entry.albums[j]
-                out.push({type: 1, id: album.id, name: album.name, detail: "",
-                          count: album.count, depth: 1, albumId: album.id})
-                if (tree.expandedAlbums[album.id]) {
-                    tree.appendTracks(out, album.id, 2)
-                }
-            }
+        for (let i = 0; i < rows.length; ++i) {
+            const row = rows[i]
+            const name = String(row.name).toLowerCase()
+            const detail = row.detail === undefined || row.detail === null
+                         ? "" : String(row.detail).toLowerCase()
+            if (name.indexOf(needle) >= 0 || (detail.length > 0 && detail.indexOf(needle) >= 0))
+                out.push(row)
         }
-        tree.entries = out
+        return out
     }
 
-    function appendTracks(out, albumId, depth) {
-        const tracks = tree.tracksOf(albumId)
-        for (let k = 0; k < tracks.length; ++k) {
-            const track = tracks[k]
-            out.push({type: 2, id: track.id, name: track.title, detail: "",
-                      count: 0, depth: depth, albumId: albumId, trackIndex: k,
-                      durationText: track.durationText, missing: track.missing})
-        }
+    /// Stable key for a top row: artist id in the artist view, album id plus
+    /// artist id in the artist/album view (an album alone is not unique there),
+    /// album id in the album view.
+    function rowKey(top) {
+        if (tree.kind === 0) return "a" + top.id
+        if (tree.kind === 2) return "p" + top.id + ":" + (top.detailId === undefined ? 0 : top.detailId)
+        return "b" + top.id
     }
 
-    /// Tracks of one album, read once and kept.  The cache is dropped by
+    /// The label an `Artist · Album` row shows.  The two halves are peers in
+    /// that view, so the separator carries the meaning: this is one artist's
+    /// copy of one album, not an album that happens to have an artist.
+    function topLabel(top) {
+        if (tree.kind !== 2) return top.name
+        return (top.detail === undefined || top.detail.length === 0)
+             ? top.name : top.detail + " · " + top.name
+    }
+
+    /// Throw the model away and rebuild it from the expanded state.  Only for
+    /// whole-list changes -- a different category, a scan, a search that changes
+    /// which rows exist.  Expanding a row goes through toggleRow() instead, so
+    /// that the delegates already on screen survive.
+    function rebuildAll() {
+        const savedY = treeList ? treeList.contentY : 0
+        rowModel.clear()
+        for (let i = 0; i < tree.visibleTopRows.length; ++i) {
+            const top = tree.visibleTopRows[i]
+            rowModel.append(tree.topRowObject(top))
+            if (!tree.expandedRows[tree.rowKey(top)]) continue
+            const tracks = tree.tracksOf(top)
+            for (let k = 0; k < tracks.length; ++k)
+                rowModel.append(tree.trackRowObject(top, tracks[k], k))
+        }
+        if (treeList) treeList.contentY = savedY
+        Qt.callLater(function () { if (treeList) treeList.contentY = savedY })
+    }
+
+    /// Tracks of one top row, read once and kept.  The cache is dropped by
     /// reload(), which is exactly when the underlying rows may have changed.
-    function tracksOf(albumId) {
-        let tracks = tree.albumCache[albumId]
+    function tracksOf(top) {
+        const key = tree.rowKey(top)
+        let tracks = tree.trackCache[key]
         if (tracks === undefined) {
-            tracks = library.albumTracks(albumId)
-            tree.albumCache[albumId] = tracks
+            if (tree.kind === 0) tracks = library.artistTracks(top.id)
+            else if (tree.kind === 2) tracks = library.albumTracks(top.id, top.detailId)
+            else tracks = library.albumTracks(top.id, 0)
+            tree.trackCache[key] = tracks
         }
         return tracks
     }
 
-    /// Toggle one branch.  The maps are replaced rather than mutated: a property
-    /// holding a var only notifies on assignment, so mutating in place would
-    /// change the data without anything repainting.
-    function toggleArtist(name) {
-        const next = Object.assign({}, tree.expandedArtists)
-        if (next[name]) delete next[name]
-        else next[name] = true
-        tree.expandedArtists = next
-        tree.rebuild()
+    function indexOfKey(key) {
+        for (let i = 0; i < rowModel.count; ++i) {
+            if (rowModel.get(i).key === key) return i
+        }
+        return -1
     }
 
-    function toggleAlbum(albumId) {
-        const next = Object.assign({}, tree.expandedAlbums)
-        if (next[albumId]) delete next[albumId]
-        else next[albumId] = true
-        tree.expandedAlbums = next
-        tree.rebuild()
+    /// Toggle one row by inserting or removing exactly the rows underneath it.
+    ///
+    /// The expanded map is still replaced rather than mutated: a property
+    /// holding a var only notifies on assignment, and the delegate reads it to
+    /// pick its arrow glyph.
+    function toggleRow(top) {
+        if (top === null || top === undefined) return
+        const key = tree.rowKey(top)
+        const wasExpanded = !!tree.expandedRows[key]
+        const next = Object.assign({}, tree.expandedRows)
+        if (wasExpanded) delete next[key]
+        else next[key] = true
+        tree.expandedRows = next
+
+        const idx = tree.indexOfKey(key)
+        if (idx < 0) { tree.rebuildAll(); return }
+
+        if (wasExpanded) {
+            // Everything between this row and the next top row is its tracks.
+            while (idx + 1 < rowModel.count && rowModel.get(idx + 1).type === 2)
+                rowModel.remove(idx + 1)
+            return
+        }
+
+        const tracks = tree.tracksOf(top)
+        for (let k = 0; k < tracks.length; ++k)
+            rowModel.insert(idx + 1 + k, tree.trackRowObject(top, tracks[k], k))
     }
 
-    /// Play one track with its album as the queue, the way double-clicking a
+    /// Play one track with the open row as the queue, the way double-clicking a
     /// row in the table plays it with the visible list as the queue.
-    function playTrack(albumId, trackIndex) {
-        const tracks = tree.tracksOf(albumId)
+    function playTrack(top, trackIndex) {
+        if (top === null || top === undefined) return
+        const tracks = tree.tracksOf(top)
         const paths = []
         let target = 0
         for (let i = 0; i < tracks.length; ++i) {
@@ -200,6 +238,16 @@ Rectangle {
         return "艺术家"
     }
 
+    /// The top row a row key came from.  Track rows carry the key of their
+    /// parent rather than the row itself, so this walks the visible rows to find
+    /// it again -- there are at most a few hundred of them.
+    function topForKey(key) {
+        for (let i = 0; i < tree.visibleTopRows.length; ++i) {
+            if (tree.rowKey(tree.visibleTopRows[i]) === key) return tree.visibleTopRows[i]
+        }
+        return null
+    }
+
     onKindChanged: reload()
 
     // A tree that is built by its declaration never sees a change: `kind: 0`
@@ -207,10 +255,16 @@ Rectangle {
     // above.  Without this the first artist view comes up empty.
     Component.onCompleted: reload()
 
-    // All three trees are declared at once but StackLayout only shows one, so
-    // re-read when this one becomes the visible one.  That is also what picks up
-    // a scan that finished while the user was on another view.
+    // All the tree views are declared at once but StackLayout only shows one,
+    // so re-read when this one becomes the visible one.  That is also what picks
+    // up a scan that finished while the user was on another view.
     onVisibleChanged: if (visible) reload()
+
+    onSearchTextChanged: {
+        tree.visibleTopRows = tree.filterRows(tree.topRows)
+        tree.rebuildAll()
+        treeList.contentY = 0
+    }
 
     // A scan or a deletion can change this tree from underneath the view.
     Connections {
@@ -225,7 +279,7 @@ Rectangle {
         anchors.fill: parent
         spacing: 0
 
-        // Toolbar: what the tree is showing, and how much of it.
+        // Toolbar: what the tree is showing, how much of it, and the search box.
         RowLayout {
             Layout.fillWidth: true
             Layout.preferredHeight: 38
@@ -237,14 +291,33 @@ Rectangle {
                 text: tree.kindName(tree.kind)
                 color: Theme.colorTextHeading
                 font.pixelSize: Theme.fontSubtitle
-                font.weight: Font.Medium
+                font.weight: Theme.fontWeightHeading
             }
             Text {
-                text: tree.topRows.length > 0 ? tree.topRows.length + " 项" : ""
+                text: tree.visibleTopRows.length > 0 ? tree.visibleTopRows.length + " 项" : ""
                 color: Theme.colorTextTertiary
                 font.pixelSize: Theme.fontSmall
             }
             Item { Layout.fillWidth: true }
+            TextField {
+                id: searchField
+                Layout.preferredWidth: Math.max(120, Math.min(220, tree.width * 0.22))
+                implicitHeight: 28
+                placeholderText: tree.kind === 2 ? "搜索艺术家 / 专辑" : "搜索"
+                selectByMouse: true
+                color: Theme.colorTextPrimary
+                placeholderTextColor: Theme.colorTextQuaternary
+                font.pixelSize: Theme.fontBodySmall
+                background: Rectangle {
+                    color: Theme.colorBgElevated
+                    radius: Theme.radiusBase
+                    border.color: searchField.activeFocus ? Theme.accent : Theme.colorBorder
+                    border.width: searchField.activeFocus ? Theme.focusRingWidth : 1
+                }
+                // No debounce: this filters rows already in memory, so the only
+                // cost is a rebuild of a few hundred entries.
+                onTextChanged: tree.searchText = text
+            }
             Text {
                 text: "单击展开，双击播放"
                 color: Theme.colorTextQuaternary
@@ -260,67 +333,84 @@ Rectangle {
             Layout.fillHeight: true
             clip: true
             boundsBehavior: Flickable.StopAtBounds
-            model: tree.entries
+            model: rowModel
+            // Row recycling, and no off-screen row cache.  A ListView otherwise keeps
+            // a buffer of delegates beyond both edges and destroys them as they leave,
+            // so scrolling a long list builds and throws away hundreds of delegate
+            // trees.  Measured on this machine, opening the track list: 167.5 MB working
+            // set / 425.4 MB private by default, 144.2 / 320.1 with these two.
+            cacheBuffer: 0
+            reuseItems: true
             ScrollBar.vertical: ScrollBar {}
 
+            // Roles are declared required rather than read through `modelData`:
+            // a ListModel delegate has no `modelData`, and required properties
+            // are also the fastest path -- no model indirection per binding.
             delegate: Rectangle {
                 id: treeRow
-                required property var modelData
                 required property int index
+                required property int type
+                required property string key
+                required property string name
+                required property string detail
+                required property int depth
+                required property int count
+                required property int trackIndex
+                required property string durationText
+                required property bool missing
+                required property string path
+                required property var trackId
 
                 width: treeList.width
-                height: treeRow.modelData.type === 1 && treeRow.modelData.depth === 0
-                        && tree.kind !== 0 ? tree.rowHeight + 6 : tree.rowHeight
+                // Top rows are headings and get one line of air; tracks are
+                // rows in a list and get none.
+                height: treeRow.depth === 0 ? tree.rowHeight + 6 : tree.rowHeight
                 color: rowMouse.containsMouse ? Theme.colorBgElevated : "transparent"
 
                 RowLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: 12 + treeRow.modelData.depth * 16
+                    anchors.leftMargin: 12 + (treeRow.depth === 0 ? 0 : 16)
                     anchors.rightMargin: 12
                     spacing: Theme.spacingSm
 
                     // Expand marker.  Tracks have none, so the indent of a track
-                    // stays at its album's label rather than one glyph deeper.
+                    // stays at its row's label rather than one glyph deeper.
                     Text {
                         Layout.preferredWidth: 12
-                        visible: treeRow.modelData.type !== 2
-                        text: treeRow.modelData.type === 0
-                              ? (tree.expandedArtists[treeRow.modelData.name] ? "\u25BE" : "\u25B8")
-                              : (tree.expandedAlbums[treeRow.modelData.albumId] ? "\u25BE" : "\u25B8")
+                        visible: treeRow.type !== 2
+                        text: tree.expandedRows[treeRow.key] ? "\u25BE" : "\u25B8"
                         color: Theme.colorTextTertiary
                         font.pixelSize: Theme.fontSmall
                     }
 
                     Text {
                         Layout.fillWidth: true
-                        text: treeRow.modelData.name
-                        color: treeRow.modelData.type === 2
-                               ? (treeRow.modelData.missing ? Theme.colorTextDisabled
-                                                            : Theme.colorTextPrimary)
+                        text: treeRow.name
+                        color: treeRow.type === 2
+                               ? (treeRow.missing ? Theme.colorTextDisabled
+                                                  : Theme.colorTextPrimary)
                                : Theme.colorTextPrimary
                         font.pixelSize: Theme.fontBody
-                        font.weight: treeRow.modelData.type === 1 && treeRow.modelData.depth === 0
-                                     && tree.kind !== 0 ? Font.Medium : Font.Normal
+                        font.weight: treeRow.type !== 2 ? Font.Medium : Font.Normal
                         elide: Text.ElideRight
                     }
 
-                    // The artist a flat album row belongs to.  Album rows in the
-                    // two flat views are the only place this is shown; in the
-                    // artist tree the heading above already says it.
+                    // Album name as a column on a track row in the artist view.
+                    // This is what replaced the album level: the information is
+                    // still on screen, it just does not cost a click.
                     Text {
-                        visible: treeRow.modelData.type === 1 && treeRow.modelData.depth === 0
-                                 && treeRow.modelData.detail.length > 0
+                        visible: treeRow.type === 2 && treeRow.detail.length > 0
                         Layout.maximumWidth: treeList.width * 0.34
-                        text: treeRow.modelData.detail
+                        text: treeRow.detail
                         color: Theme.colorTextTertiary
                         font.pixelSize: Theme.fontBodySmall
                         elide: Text.ElideRight
                     }
 
                     Text {
-                        text: treeRow.modelData.type === 2
-                              ? treeRow.modelData.durationText
-                              : (treeRow.modelData.count > 0 ? treeRow.modelData.count : "")
+                        text: treeRow.type === 2
+                              ? treeRow.durationText
+                              : (treeRow.count > 0 ? treeRow.count : "")
                         color: Theme.colorTextQuaternary
                         font.pixelSize: Theme.fontSmall
                     }
@@ -330,15 +420,28 @@ Rectangle {
                     id: rowMouse
                     anchors.fill: parent
                     hoverEnabled: true
-                    acceptedButtons: Qt.LeftButton
-                    onClicked: {
-                        const row = treeRow.modelData
-                        if (row.type === 0) tree.toggleArtist(row.name)
-                        else if (row.type === 1) tree.toggleAlbum(row.albumId)
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    onClicked: function (mouse) {
+                        if (mouse.button === Qt.RightButton) {
+                            // Only tracks have a context menu.  A heading's
+                            // operations are "expand" and "collapse", which the
+                            // left button already does.
+                            if (treeRow.type !== 2) return
+                            tree.contextTrack = {
+                                id: treeRow.trackId,
+                                name: treeRow.name,
+                                path: treeRow.path,
+                                key: treeRow.key,
+                                trackIndex: treeRow.trackIndex
+                            }
+                            trackMenu.popup()
+                            return
+                        }
+                        if (treeRow.type !== 2) tree.toggleRow(tree.topForKey(treeRow.key))
                     }
                     onDoubleClicked: {
-                        const row = treeRow.modelData
-                        if (row.type === 2) tree.playTrack(row.albumId, row.trackIndex)
+                        if (treeRow.type === 2)
+                            tree.playTrack(tree.topForKey(treeRow.key), treeRow.trackIndex)
                     }
                 }
             }
@@ -348,10 +451,182 @@ Rectangle {
             Layout.fillWidth: true
             Layout.leftMargin: 12
             Layout.bottomMargin: 12
-            visible: tree.entries.length === 0
-            text: "这里还没有内容，先在「设置」里扫描曲库"
+            visible: rowModel.count === 0
+            text: tree.searchText.length > 0
+                  ? "没有名字匹配「" + tree.searchText + "」的艺术家或专辑"
+                  : "这里还没有内容，先在「设置」里扫描曲库"
             color: Theme.colorTextTertiary
             font.pixelSize: Theme.fontSmall
+        }
+    }
+
+    // --- Track context menu -------------------------------------------------
+    //
+    // One instance at the root rather than one per delegate: a delegate is
+    // recycled for every row on screen, and Menu is the most expensive subtree
+    // in this file.  popup() with no arguments opens at the cursor.
+    Menu {
+        id: trackMenu
+
+        MenuItem {
+            text: "播放"
+            onTriggered: {
+                const row = tree.contextTrack
+                if (!row) return
+                tree.playTrack(tree.topForKey(row.key), row.trackIndex)
+            }
+        }
+
+        MenuItem {
+            text: "添加到播放队列"
+            onTriggered: {
+                const row = tree.contextTrack
+                if (row && row.path.length > 0) player.appendPaths([row.path])
+            }
+        }
+
+        Menu {
+            id: addToPlaylistFromTree
+            title: "添加到播放列表"
+
+            // Rebuilt on open so a list created a moment ago is already offered.
+            onAboutToShow: {
+                while (count > 0) removeItem(itemAt(0))
+                const targets = playlists.targets()
+                for (let i = 0; i < targets.length; ++i) {
+                    addItem(playlistEntry.createObject(null, {
+                        text: targets[i].name,
+                        targetUid: targets[i].uid
+                    }))
+                }
+                if (count === 0) addItem(emptyHint.createObject(null, {}))
+            }
+
+            Component {
+                id: playlistEntry
+                MenuItem {
+                    property string targetUid: ""
+                    onTriggered: {
+                        const row = tree.contextTrack
+                        if (row && row.path.length > 0)
+                            playlists.addPaths(targetUid, [row.path])
+                    }
+                }
+            }
+
+            Component {
+                id: emptyHint
+                MenuItem {
+                    text: "还没有播放列表"
+                    enabled: false
+                }
+            }
+        }
+
+        MenuSeparator {}
+
+        MenuItem {
+            text: "从曲库删除"
+            enabled: tree.contextTrack !== null && tree.contextTrack.id > 0
+            onTriggered: deleteOverlay.ask(tree.contextTrack)
+        }
+    }
+
+    // Confirmation for 从曲库删除, drawn as a plain overlay rather than a
+    // Material Dialog.  A Dialog derives implicitHeight from its content, and a
+    // wrapping label whose width is fed by that height sets the two to fight:
+    // QML reports "Binding loop detected for property implicitHeight" and the
+    // dialog never settles on a size.  Nothing here is self-referential --
+    // the panel's height comes from the column's implicit height, and the
+    // column's width comes from the panel's fixed width -- so it converges.
+    Rectangle {
+        id: deleteOverlay
+        anchors.fill: parent
+        z: 20
+        visible: false
+        color: Theme.colorScrim
+
+        property var track: null
+
+        function ask(trackRow) {
+            track = trackRow
+            visible = true
+        }
+
+        // Swallow clicks that would otherwise reach the rows underneath.
+        MouseArea { anchors.fill: parent }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(380, deleteOverlay.width - 48)
+            height: deleteColumn.implicitHeight + Theme.spacingLg * 2
+            radius: Theme.radiusBase
+            color: Theme.colorBgElevated
+            border.color: Theme.colorBorder
+            border.width: 1
+
+            ColumnLayout {
+                id: deleteColumn
+                anchors.fill: parent
+                anchors.margins: Theme.spacingLg
+                spacing: Theme.spacingMd
+
+                Text {
+                    Layout.fillWidth: true
+                    text: deleteOverlay.track
+                          ? "从曲库删除「" + deleteOverlay.track.name + "」？"
+                          : "从曲库删除？"
+                    color: Theme.colorTextPrimary
+                    font.pixelSize: Theme.fontSubtitle
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    // The two branches are not variations on a theme, they are the
+                    // two different outcomes, and the setting is what decides
+                    // which one happens.  The no-delete branch cannot promise that
+                    // a later scan will skip the song: the library keeps no record
+                    // of a deletion (docs/DATA_MODEL.md 2.4), so a file left on
+                    // disk is registered again by the next scan.
+                    text: library.deleteFilesOnRemoval
+                        ? "音频文件会一并删除，无法撤销。"
+                        : "音频文件不会被删除。下次扫描时，它还会被重新加回曲库。"
+                    color: library.deleteFilesOnRemoval
+                        ? Theme.colorErrorText
+                        : Theme.colorTextSecondary
+                    font.pixelSize: Theme.fontBodySmall
+                    wrapMode: Text.WordWrap
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.spacingSm
+
+                    Item { Layout.fillWidth: true }
+
+                    Button {
+                        text: "取消"
+                        flat: true
+                        implicitHeight: 30
+                        onClicked: deleteOverlay.visible = false
+                    }
+
+                    Button {
+                        text: library.deleteFilesOnRemoval ? "删除文件和记录" : "删除"
+                        flat: true
+                        implicitHeight: 30
+                        Material.foreground: Theme.colorErrorText
+                        onClicked: {
+                            const target = deleteOverlay.track
+                            deleteOverlay.visible = false
+                            if (target && library.deleteTrackIds([target.id]) > 0)
+                                tree.reload()
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -359,6 +359,9 @@ Rectangle {
                             clip: true
                             boundsBehavior: Flickable.StopAtBounds
                             model: library.folders
+                            // See LibraryNav.qml: TreeView wraps a TableView,
+                            // which has `reuseItems` but no `cacheBuffer`.
+                            reuseItems: true
                             ScrollBar.vertical: ScrollBar {}
 
                             delegate: TreeViewDelegate {

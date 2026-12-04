@@ -169,6 +169,14 @@ void append_filter(const TrackQuery& query, std::string& sql, std::vector<Bind>&
             sql += " AND t.album_id = ";
             bind_int(query.album_id);
             break;
+        case TrackFilter::AlbumArtist:
+            // One album as performed by one artist.  An album id alone would
+            // merge every collaborator on a compilation into one row.
+            sql += " AND t.album_id = ";
+            bind_int(query.album_id);
+            sql += " AND COALESCE(t.primary_artist_id, 0) = ";
+            bind_int(query.artist_id);
+            break;
         case TrackFilter::Genre:
             sql += " AND COALESCE(t.genre, '') = ";
             bind_text(query.genre);
@@ -949,15 +957,19 @@ Status LibraryStore::load_groups(GroupKind kind, std::vector<LibraryGroup>& out)
         return make_error(ErrorCode::InvalidState, "library is not open");
     }
 
-    // Each branch returns (id, name, detail, count) in that column order so the
-    // row loop below stays identical.  Counting only tracks that still have a
-    // file keeps a bucket from opening onto an empty list when its songs live
-    // on a drive that is not plugged in.
+    // Each branch returns (id, name, detail, count, detail_id) in that column
+    // order so the row loop below stays identical.  Counting only tracks that
+    // still have a file keeps a bucket from opening onto an empty list when its
+    // songs live on a drive that is not plugged in.
+    //
+    // detail_id is the row id behind `detail` and is only meaningful for
+    // ArtistAlbum, where the pair is (album, performing artist) and expanding it
+    // must filter by both.  The other branches select 0.
     std::string sql;
     switch (kind) {
         case GroupKind::Artist:
             sql = R"SQL(
-SELECT ar.id, ar.name, '', COUNT(t.id)
+SELECT ar.id, ar.name, '', COUNT(t.id), 0
   FROM artists ar
   JOIN tracks t ON t.primary_artist_id = ar.id
  WHERE t.has_local_file = 1
@@ -967,7 +979,7 @@ SELECT ar.id, ar.name, '', COUNT(t.id)
             break;
         case GroupKind::Album:
             sql = R"SQL(
-SELECT al.id, al.title, COALESCE(ar.name, ''), COUNT(t.id)
+SELECT al.id, al.title, COALESCE(ar.name, ''), COUNT(t.id), 0
   FROM albums al
   JOIN tracks t ON t.album_id = al.id
   LEFT JOIN artists ar ON ar.id = al.album_artist_id
@@ -980,7 +992,8 @@ SELECT al.id, al.title, COALESCE(ar.name, ''), COUNT(t.id)
             // One row per (album, performing artist) pair, so the list can be
             // read artist first and album second.
             sql = R"SQL(
-SELECT al.id, al.title, COALESCE(ar.name, ''), COUNT(t.id)
+SELECT al.id, al.title, COALESCE(ar.name, ''), COUNT(t.id),
+       COALESCE(t.primary_artist_id, 0)
   FROM albums al
   JOIN tracks t ON t.album_id = al.id
   LEFT JOIN artists ar ON ar.id = t.primary_artist_id
@@ -992,7 +1005,7 @@ SELECT al.id, al.title, COALESCE(ar.name, ''), COUNT(t.id)
             break;
         case GroupKind::Genre:
             sql = R"SQL(
-SELECT 0, COALESCE(t.genre, ''), '', COUNT(t.id)
+SELECT 0, COALESCE(t.genre, ''), '', COUNT(t.id), 0
   FROM tracks t
  WHERE t.has_local_file = 1 AND COALESCE(t.genre, '') <> ''
  GROUP BY COALESCE(t.genre, '')
@@ -1001,7 +1014,7 @@ SELECT 0, COALESCE(t.genre, ''), '', COUNT(t.id)
             break;
         case GroupKind::Year:
             sql = R"SQL(
-SELECT 0, CAST(COALESCE(t.year, 0) AS TEXT), '', COUNT(t.id)
+SELECT 0, CAST(COALESCE(t.year, 0) AS TEXT), '', COUNT(t.id), 0
   FROM tracks t
  WHERE t.has_local_file = 1
  GROUP BY COALESCE(t.year, 0)
@@ -1018,6 +1031,7 @@ SELECT 0, CAST(COALESCE(t.year, 0) AS TEXT), '', COUNT(t.id)
         group.name = st.text(1);
         group.detail = st.text(2);
         group.track_count = static_cast<int>(st.int64(3));
+        group.detail_id = st.int64(4);
         out.push_back(std::move(group));
     }
     return Status::success();
