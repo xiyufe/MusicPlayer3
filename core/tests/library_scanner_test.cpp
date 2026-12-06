@@ -20,6 +20,7 @@
 //   * cancelling must not leave half-reconciled `present` flags.
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -621,6 +622,175 @@ void test_scan_ignores_non_audio()
 /// The regression this covers: the scan filter used to compare only the
 /// extension, so a JPEG renamed to `.mp3` was adopted into the library and then
 /// failed at decode time.  It must now be dropped during enumeration.
+// ---------------------------------------------------------------------------
+// The scan split into enumerate() + ingest().
+//
+// The split exists so a platform that can only enumerate from its own language
+// (a SAF tree on Android, where the only entry point is ContentResolver.query()
+// from Kotlin) can hand the list to ingest() instead of reimplementing the
+// reconcile and register passes.  The tests below are about the seam: the two
+// halves must be usable alone, and scan() must still behave exactly as before.
+// ---------------------------------------------------------------------------
+
+void test_enumerate_does_not_write()
+{
+    std::printf("test_enumerate_does_not_write\n");
+    const std::string db = temp_db_path("enumerate.db");
+    remove_db(db);
+
+    const std::string root = make_dir("enumerate_library");
+    make_wav("enumerate_library/one.wav", 4410);
+    make_wav("enumerate_library/two.wav", 8820);
+
+    mp3::LibraryFolderStore folders;
+    folders.open(db);
+    folders.set_checked(root, true);
+
+    mp3::LibraryScanner scanner;
+    scanner.open(db);
+
+    std::vector<mp3::ScannedFile> files;
+    mp3::ScanResult walked;
+    const mp3::Status st = scanner.enumerate(nullptr, {}, files, walked);
+    check("enumerate succeeds", st.ok());
+    check_int("enumerate returns both files", static_cast<long long>(files.size()), 2);
+    check_int("the result reports both files", static_cast<long long>(walked.files_seen), 2);
+
+    // The list carries what the reconcile pass needs, and nothing else.
+    bool found_one = false;
+    for (const mp3::ScannedFile& file : files) {
+        if (file.name == "one.wav") {
+            found_one = true;
+            check("the folder is recorded", file.folder == root);
+            check("the size was stat()ed", file.size > 0);
+            check("the mtime was stat()ed", file.mtime_ms > 0);
+        }
+    }
+    check("the enumerated names are the file names", found_one);
+
+    {
+        mp3::LibraryStore library;
+        library.open(db);
+        int count = -1;
+        library.track_count(count);
+        check_int("enumerate alone registered nothing", count, 0);
+    }
+}
+
+void test_ingest_accepts_an_external_list()
+{
+    std::printf("test_ingest_accepts_an_external_list\n");
+    const std::string db = temp_db_path("ingest.db");
+    remove_db(db);
+
+    const std::string root = make_dir("ingest_library");
+    const std::string song = make_wav("ingest_library/song.wav", 4410);
+
+    mp3::LibraryFolderStore folders;
+    folders.open(db);
+    folders.set_checked(root, true);
+
+    // Hand-built on purpose: this is the shape a Kotlin enumerator would
+    // produce.  ingest() must not ask the disk where the files are -- it only
+    // needs the (size, mtime) pair, which comes from the caller's own stat().
+    mp3::ScannedFile entry;
+    entry.path = song;
+    entry.folder = root;
+    entry.name = "song.wav";
+    {
+        std::error_code ec;
+        entry.size = static_cast<std::int64_t>(std::filesystem::file_size(song, ec));
+        check("the fixture size is readable", !ec);
+        const auto mtime = std::filesystem::last_write_time(song, ec);
+        check("the fixture mtime is readable", !ec);
+        // Milliseconds since the epoch, the unit track_files stores.  Clamping
+        // at zero is fine: the value is only compared against itself later.
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            mtime.time_since_epoch())
+                            .count();
+        entry.mtime_ms = ms;
+    }
+
+    mp3::LibraryScanner scanner;
+    scanner.open(db);
+
+    std::vector<mp3::ScannedFile> files{entry};
+    mp3::ScanResult result;
+    const mp3::Status st = scanner.ingest(files, nullptr, {}, result);
+    check("ingest succeeds", st.ok());
+    check_int("the result saw one file", static_cast<long long>(result.files_seen), 1);
+    check_int("the file was registered", static_cast<long long>(result.new_files), 1);
+    check_int("nothing was reported missing",
+              static_cast<long long>(result.missing_files), 0);
+
+    {
+        mp3::LibraryStore library;
+        library.open(db);
+        int count = -1;
+        library.track_count(count);
+        check_int("the library has the track", count, 1);
+    }
+
+    // A second ingest of the *same* hand-built list is deliberately not
+    // asserted to be a no-op: register_file() records the size and mtime it
+    // stat()s itself, and a value computed another way can differ by rounding,
+    // which would read as "the bytes changed".  The no-op guarantee is asserted
+    // in test_scan_equals_enumerate_then_ingest, where the list comes from
+    // enumerate() and therefore from the same stat() as the stored row.
+}
+
+void test_scan_equals_enumerate_then_ingest()
+{
+    std::printf("test_scan_equals_enumerate_then_ingest\n");
+    const std::string db = temp_db_path("split.db");
+    remove_db(db);
+
+    const std::string root = make_dir("split_library");
+    make_wav("split_library/a.wav", 4410);
+    make_wav("split_library/b.wav", 8820);
+    make_dir("split_library/sub");
+    make_wav("split_library/sub/c.wav", 13230);
+
+    mp3::LibraryFolderStore folders;
+    folders.open(db);
+    folders.set_checked(root, true);
+
+    mp3::LibraryScanner scanner;
+    scanner.open(db);
+
+    std::vector<mp3::ScannedFile> files;
+    mp3::ScanResult walked;
+    check("enumerate succeeds", scanner.enumerate(nullptr, {}, files, walked).ok());
+
+    mp3::ScanResult ingested;
+    check("ingest succeeds", scanner.ingest(files, nullptr, {}, ingested).ok());
+    check_int("the split scan registered the same three",
+              static_cast<long long>(ingested.new_files), 3);
+    check_int("the split scan saw the same three",
+              static_cast<long long>(ingested.files_seen), 3);
+    check_int("nothing was missing", static_cast<long long>(ingested.missing_files), 0);
+
+    // scan() on the same tree changes nothing, which also proves the two paths
+    // leave the database in the same state.
+    mp3::ScanResult whole;
+    check("scan succeeds", scanner.scan(nullptr, {}, whole).ok());
+    check_int("scan sees the same three", static_cast<long long>(whole.files_seen), 3);
+    check_int("scan found no new files", static_cast<long long>(whole.new_files), 0);
+    check_int("scan found no renames", static_cast<long long>(whole.renamed_files), 0);
+    check_int("scan found nothing missing", static_cast<long long>(whole.missing_files), 0);
+}
+
+void test_ingest_without_open_is_an_error()
+{
+    std::printf("test_ingest_without_open_is_an_error\n");
+    mp3::LibraryScanner scanner;
+    std::vector<mp3::ScannedFile> files;
+    mp3::ScanResult result;
+    const mp3::Status st = scanner.ingest(files, nullptr, {}, result);
+    check("ingest on a closed scanner is an error", !st.ok());
+    check("the error is InvalidState", st.code() == mp3::ErrorCode::InvalidState);
+}
+
 void test_scan_ignores_misnamed_audio()
 {
     std::printf("test_scan_ignores_misnamed_audio\n");
@@ -681,6 +851,10 @@ int main()
     test_scan_without_folders_is_an_error();
     test_scan_ignores_non_audio();
     test_scan_ignores_misnamed_audio();
+    test_enumerate_does_not_write();
+    test_ingest_accepts_an_external_list();
+    test_scan_equals_enumerate_then_ingest();
+    test_ingest_without_open_is_an_error();
 
     if (g_failures == 0) {
         std::printf("\nPASSED (0 failures)\n");

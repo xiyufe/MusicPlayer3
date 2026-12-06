@@ -31,14 +31,14 @@
 | 区域 | 已完成 | 设计已定 | 未开始 | 合计 |
 | --- | --- | --- | --- | --- |
 | A 仓库骨架 | 6 | 0 | 0 | 6 |
-| B 播放内核 | 26 | 2 | 6 | 34 |
-| C 曲库 | 4 | 8 | 4 | 16 |
+| B 播放内核 | 29 | 2 | 5 | 36 |
+| C 曲库 | 5 | 8 | 4 | 17 |
 | D 播放历史与统计 | 0 | 9 | 2 | 11 |
 | E 同步与备份 | 0 | 10 | 4 | 14 |
 | F 智能播放列表（推后到 v0.5+） | 0 | 5 | 3 | 8 |
 | G 歌词 | 0 | 5 | 1 | 6 |
-| H UI 与体验 | 17 | 2 | 9 | 28 |
-| **合计** | **53** | **41** | **29** | **123** |
+| H UI 与体验 | 20 | 3 | 9 | 32 |
+| **合计** | **60** | **42** | **28** | **131** |
 
 > **v0.1「最小可听」已经能跑了**（2026-11-26）：打开一个音频文件，Windows 上能听到声音，能暂停、能拖进度条 seek，全程零 underrun。技术栈是 g++ 16.2 + MSYS2 Qt 6.12 + FFmpeg 9.1 + miniaudio 0.11.26，`ctest` 九个测试套件全绿。
 >
@@ -341,6 +341,49 @@
   **验证**：真机静态探针（NDK clang 静态链 vendored `sqlite3.c` + `kLibrarySchema`）11 项全过——建库、整份 schema、外键级联、`play_history` 部分索引、`v_stats` 视图、`v_stats` 保留 `play_count=0` 的行。**探针本身两个坑**：`sqlite3.c` 必须用 C 编译器（`aarch64-linux-android26-clang`）单独编成 `.o` 再用 clang++ 链，直接把 `.c` 塞给 clang++ 会报 `redefinition of 'sqlite3WhereTrace'`；`/data/local/tmp/probe.db` 在 `run-as` 下不可写，探针必须用相对路径在 `files/` 里跑（这也说明 app 的库要落在 `getFilesDir()`/`getDatabasePath()` 内）。Windows 端 `-- MusicPlayer3: SQLite enabled (3.54.1)` 仍走 pkg-config，13 个测试全绿。
   **体积预算对比**：release 14.3 MB（无 SQLite）→ 15.8 MB（含 SQLite），预算 20 MB 内还剩 4.2 MB。
 
+- [x] **T-B35 Android 曲库扫描：JNI 入口 + 库路径 + 扫描线程**（2026-12-04 完成，🧑 你定的顺序 ④）
+  **为什么单独一条**：T-B34 只解决了"有地方存"，扫描本身一行代码都还没写。`core/src/library_scanner.cpp` 在 Android 上原样可用（[ARCHITECTURE.md](ARCHITECTURE.md) §7 的实测结论），所以这一条几乎全是**接线**，不是算法。
+  **已经确定的部分**：
+  - `apps/android/app/src/main/cpp/jni_bridge.cpp` 现在 17 个导出符号全是 `Java_com_musicplayer3_audio_NativeBridge_native*`，没有任何曲库入口，扫描要新增一组 `nativeLibrary*`。
+  - 库文件必须落在 `getDatabasePath()` / `getFilesDir()` 内（T-B34 的探针坑：`/data/local/tmp/*.db` 在 `run-as` 下不可写）。
+  - **扫描不能复用 `NativePlayer` 的单线程 executor**——扫描是秒级到分钟级的阻塞操作，排在同一条线程上会把播放卡住，必须单独一条线程。
+  - 进度不能直接用 `ScanProgressFn` 回调 Kotlin：它**从调用线程触发**（`core/include/mp3/library_scanner.h` 的注释明说），JNI 回调还要 `AttachCurrentThread`。改成 native 侧存一份 `std::atomic` 快照，Kotlin 每 200 ms 轮询。
+  **拍板结论（2026-12-04，用户 m14241 提出方向后讨论定案）**：
+  ①**枚举留在 C++，默认路径不走 Kotlin。** 三条理由：`core/src/fs_util.cpp` 的 POSIX 分支就是 `opendir`/`readdir`/`stat`，Android 上原样可用（ARCHITECTURE §7 实测）；三态剪枝（`rules.is_checked(dir) || has_explicit_descendant(dir)`）已经在 `library_scanner_test.cpp` 有断言钉着，搬到 Kotlin 就是两份实现会漂移；**MediaStore 枚举会重演 T-B36 的假阴性**——它只在被广播时更新行，别的程序写进来的文件不在表里 = 静默漏歌。
+  但用户提的形状对 SAF 是对的：`ContentResolver.query()` + projection 只能在 Kotlin 做。于是把 `LibraryScanner` 拆成 `enumerate()`（只有枚举，产出 `std::vector<ScannedFile>`）+ `ingest()`（核对 + 登记，吃一份 `ScannedFile` 列表），`scan()` 是两者串联、行为不变。`ScannedFile` 只有 `path`/`folder`/`name`/`size`/`mtime_ms` 五个字段。**这一步已完成**（`core/include/mp3/library_scanner.h`、`core/src/library_scanner.cpp`），`library_scanner_test` 新增 4 组共 21 个断言，全部 13 个测试可执行文件全绿。将来 `scan_method = saf` 就是"Kotlin 打包列表 + 一次 JNI 调用"。
+  ②**`folder_path_key()` 已经无条件 ASCII 小写，JNI 入口不需要再转。** `core/src/library_folders.cpp:78`（桩分支在 `:365`）两份实现都没有 `_WIN32`/`__ANDROID__` 条件编译。**而且放在 JNI 层转是错的层次**：`LibraryFolderRules`、`LibraryFolderStore::set_checked`、`LibraryScanner` 都直接调它，JNI 转一次只会让"从 JNI 来的路径"和"扫描出来的路径"走两套规则。`docs/DATA_MODEL.md` 的「Android 大小写敏感」那句已按真机实测改成"两端一致、ASCII 大小写不敏感"，实测表与文件系统边界（NTFS / FUSE emulated / **exFAT/FAT32** 一致，**ext4 默认 / F2FS 默认不一致**）写在 DATA_MODEL §2.8.1.1 与 ARCHITECTURE §7 ④⑤。
+  **批量传输的结论**：扫描这条路上每文件零次 JNI 交叉（`nativeLibraryScan()` 进去，整个循环在 native 里跑，进度靠 `std::atomic` 快照给 Kotlin 每 200 ms 读一次），所以 `String[]`/`DirectByteBuffer` 在这里解决的是不存在的问题（1647 条路径约 100 KB）。真正按文件计的成本是 `compute_fingerprint` 3.19 ms/首 + TagLib 读标签 + **每个新文件一个 `BEGIN IMMEDIATE`/`COMMIT`**——可优化项是合并事务，不是合并传输。**批量数组的真正用武之地是给 UI 拉曲目**（`nativeLibraryTracks(h, offset, limit)` 一次一页 200 行），那里用扁平 `String[]` + `LongArray`/`IntArray` 就够，`ByteArray` 打包等实测不够快再上。
+  **同时要做的接线**：`READ_MEDIA_AUDIO` 运行时请求接到 `MainActivity.kt`（照 `requestNotifications` 的 `registerForActivityResult` 模式），拒绝时「库」页给可操作提示；`ui/AppShell.kt` 的 `LibraryScreen()` 从 `EmptyDestination` 换成真实曲目列表（复用 `query_tracks`），并把「选文件」按钮从播放页移进来；`CorePlayer.openCurrentItem()` 现在只走 `contentResolver.openFileDescriptor(uri)`，曲库接上后要能打开真实绝对路径（`file://` 分支）；`AndroidManifest.xml` 顶部「Still no storage permission…」那段注释要改写（文件里其实已经声明了 `READ_MEDIA_AUDIO`）。**记录路径必须是 `/storage/emulated/0/...` 形式，不能是 `/sdcard/...`**（`/sdcard` 是符号链接链，而 `normalize_folder_path()` 不解析符号链接，同目录两种写法会产生两个键）。
+  **实施结果（2026-12-04 完成）**：
+  - `apps/android/app/src/main/cpp/jni_bridge.cpp` 从 392 行增到约 900 行，导出符号 17 → 29。新增 12 个：`nativeLibraryOpen(dbPath)->long`、`nativeLibraryClose`、`nativeLibrarySetFolder`、`nativeLibraryFolders`、`nativeListDirectories`、`nativeLibraryScan`、`nativeLibraryCancelScan`、`nativeLibraryScanProgress`（8 个 long）、`nativeLibraryScanResult`（8 个 long）、`nativeLibraryScanError`、`nativeLibraryTracks(offset,limit)`（stride 16）、`nativeLibraryTrackCount`。内部 `struct LibraryHandle` 持有**三个独立连接**（`LibraryScanner` 扫描线程专用、`LibraryFolderStore`、`LibraryStore`），理由同桌面端：扫描持写锁数秒，浏览不能堵在后面，WAL 让读者并行。目录浏览器自己写 `opendir`/`readdir`/`stat`，**不用** `core/src/fs_util.h`——那是私有头、没有安装规则，跨目录 include 是脆的。
+  - 新增 `audio/LibraryRepository.kt`（独立单线程 `mp3-library`，优先级 `NORM_PRIORITY` 低于播放器的 `NORM_PRIORITY+1`：扫描抢 CPU 可以，抢解码器不行；库落 `getDatabasePath("playlists.db")`，`getDatabasePath` 只算路径不建目录所以要自己 `mkdirs()`）、`ui/LibraryViewModel.kt`（200 ms 轮询进度、分页 200 行、触底预取 8 行）、`ui/LibraryScreen.kt`（标题行 + 扫描条 + 曲目列表 + 文件夹对话框 + 目录浏览器 + 溢出菜单）。
+  - `MainActivity.kt` 加 `READ_MEDIA_AUDIO` 运行时请求（`SDK_INT >= TIRAMISU` 用 `READ_MEDIA_AUDIO`，否则 `READ_EXTERNAL_STORAGE`）；`CorePlayer.openCurrentItem()` 加 `uri.scheme == "file"` → `player.open(uri.path)` 分支；「选文件」从播放页移进曲库溢出菜单。
+  - **实测踩到的两个坑**：①**Android 构建没有 `MP3_HAVE_TAGLIB`**（NDK 下没有 pkg-config，TagLib 不可用），`read_metadata()` 返回 `NotSupported`，而 `LibraryStore::register_file()` 把它当致命错误 → 1647 个文件全部计入 `failed_files`、`new_files` = 0、扫描「成功」但一首没进库。这同时是一处**契约违反**（ARCHITECTURE §6 承诺「元数据为空，仍可播放」）→ 修 `register_file()`：`NotSupported` 降级为空元数据，其余错误照旧返回。②**重扫不会补元数据**：`ingest()` 只在文件 size/mtime 变了才重新 `register_file()`，所以修完后必须先清 `tracks`/`track_files`（保留 `library_folders`）再扫。验证时必须连 `playlists.db-wal` 一起拉（`adb exec-out` 不是 `adb shell`，否则 CRLF 破坏 WAL），否则读到的是空壳。
+  - **当时的临时修法是加一个 FFmpeg 元数据后端，2026-12-05 已撤销。** 那版用 `AVFormatContext` 的 `AVDictionary` 读标签（「打开、读字典、关闭」，不解码任何包），`metadata.cpp` 改成 TagLib 优先、FFmpeg 兜底。它读得出来但**写不回去**（T-B07 编辑标签要用），而且两套解析规则一旦分叉，同一首曲子在两端的标题/音轨号会不一样——这种 bug 极难查，因为两端各自都「对」。所以撤掉，改成两端都用 TagLib（见下一条）。
+  - **真机验证（vivo V2157A / Android 14）**：扫描 1647 个文件 → 1643 首进库（差 4 是 4 首曲目各有 2 个文件、指纹相同被正确去重合并，`track_files` 仍是 1647 行）。列表按标题拼音序正确渲染，标题/艺术家/专辑/时长全部真实；点行播放正常（迷你条 `0:03 / 3:30`）；`track_ratings` 空、`duration_ms = 0` 的行 0 条。
+  - `AndroidManifest.xml` 顶部那段注释经核实**已经不存在**（上一轮 m14351 的 diff 改过），此项作废。
+  总览 53/41/29 → 53/41/30（新增 T-B35，共 124 条）。
+
+- [x] **T-B36 Android 增量判据：`stat()`，不是 MediaStore 的 `GENERATION_MODIFIED`**（2026-12-04 定案，🧑 你提的方向）
+  你的设想是 `MediaStore.MediaColumns.GENERATION_MODIFIED` 配 `MediaStore.getVersion()`、`DATE_MODIFIED` 作辅助。**实测两条都不成立**，所以没有采用。完整证据表在 [ARCHITECTURE.md](ARCHITECTURE.md) §7，这里记结论和为什么。
+  **假阳性**：`generation_modified` 跟踪的是 MediaStore 这一行的更新次数，不是文件内容——**`touch` 只改 mtime、内容一个字节没变，它也 +2**（基线 2795279 → 2795289）。用它判"文件变了"只会白算一次指纹。
+  **假阴性（致命）**：直接改写文件内容、不发任何广播，等 14 秒后 `generation_modified` 与 `date_modified` 都不变——MediaStore 不感知外部写入，它只在被广播或自己的 API 写入时才更新行。用它做增量会**静默漏掉所有由其它程序写进来的改动**，那是丢歌，比多算一次哈希严重得多。
+  **定案：两端都用 `stat()` 做增量判据**，MediaStore 只用于权限与"哪些目录算音乐"这类枚举辅助，不做变化检测。前提是应用进程内 `opendir` / `readdir` / `stat` 对 `/storage/emulated/0` 确实可用——用应用内 native 探针验过（`u:r:untrusted_app:s0` + `READ_MEDIA_AUDIO`：`files=923 dirs=0 stat_failures=0`，`st_mtime` 与 `date_modified` 逐位一致）。因此 T-C05 的 `(file_size, file_mtime, fp_verified_at)` 判据一个字不用改，`register_file()` 也不需要按 fd 注册的重载。
+  总览 53/41/30 → 54/41/30（新增 T-B36，共 125 条）。
+
+- [x] **T-B37 两端统一用 TagLib：Android 源码 vendor + NDK 交叉编译**（2026-12-05 完成，🧑 你拍的方案 1）
+  **为什么改**：T-B35 期间为了让 Android 的曲库能读到标签，临时加了一个 FFmpeg 元数据后端（`AVDictionary`）。它读得出来，但**写不回去**（T-B07 编辑标签要用），更要紧的是同一份文件在两端由两套解析规则给出标题/音轨号，一旦分叉，「同一曲库两端排序不同」这种 bug 极难查——两端各自都「对」。你选了「两端都用 TagLib」。
+  **接入方式**：TagLib 2.3.2 源码 vendor 进 `third_party/taglib/`（3.4 MB，含它硬依赖的 `3rdparty/utfcpp/` 4.0.6），`core/CMakeLists.txt` 里 `add_subdirectory` 编成静态库。Windows 侧**不动**：仍走 `pkg_check_modules(taglib)` 用 MSYS2 的 2.3.2，`libtag-2.dll` 已在。
+  **五个接入细节**：
+  1. **`BUILD_TESTING` 必须用 `CACHE ... FORCE` 关掉**：TagLib 顶层 `CMakeLists.txt:8` 有 `include(CTest)`，它会把 `BUILD_TESTING` 重新置 ON，普通 `set()` 会被覆盖。`BUILD_BINDINGS`（C API，没人调）与 `BUILD_EXAMPLES` 一并关。
+  2. **`tag` 目标只有 `INSTALL_INTERFACE` 的 include**（`taglib/CMakeLists.txt:537-540`），没有 `BUILD_INTERFACE`；而它的公开头分散在 30 个子目录（`toolkit/`、`mpeg/id3v2/`、`ogg/flac/`…），源码里却按**安装后的平铺形式** `#include <taglib/fileref.h>`。所以在构建树里把 163 个头（160 个 `.h` + `tlist.tcc`/`tmap.tcc` + 生成的 `taglib_config.h`）**平铺复制**到一个目录，只加一条 `-I`。这样 `taglib_metadata.cpp` 的 include 一行都不用改，两端写法一致。
+  3. **`taglib_config.h` 由 TagLib 的 configure 步骤生成**到 `<build>/taglib/`，必须在 `add_subdirectory()` **之后**复制，否则文件还不存在。
+  4. **`TAGLIB_STATIC` 是 PUBLIC**（`taglib/CMakeLists.txt:556-558`），链接方自动获得，不用自己定义。
+  5. **PIC 不需要额外处理**：TagLib 没设 `POSITION_INDEPENDENT_CODE`，但 NDK toolchain 默认给 `ON`，静态库链进 `libmp3jni.so` 无重定位报错（探针实测）。
+  **删掉的东西**：`core/src/backend/ffmpeg/ffmpeg_metadata.{h,cpp}`、`core/CMakeLists.txt` 的源文件行、`metadata.cpp` 的 `#elif FFMPEG` 分支与 `metadata_supported()` 里的 `|| FFMPEG`。**保留** `library.cpp` 的 `NotSupported` 降级补丁——它不是 Android 专用补丁，而是 ARCHITECTURE §6「元数据为空，仍可播放」这条契约的正确实现。
+  **验证**：Windows `cmake --build build` 全绿、12 个测试全过（`mp3_play_stats_test` 首跑因临时目录残留报 1 failures，连跑三次全过，是既有的夹具清理问题）。Android `gradle :app:assembleDebug` 成功，`libmp3jni.so` 里 `MP3_HAVE_TAGLIB=1`、`_ZN6TagLib*` 符号 2210 个、JNI 符号 29 个；`libtag.a` 34,498,212 B（未 strip）。**代价写明白**：`libmp3jni.so` arm64 从约 20 MB 涨到 37.4 MB（debug，未 strip）；strip 后 4,761,480 B（原约 1.2 MB），release APK **15,788,169 → 17,901,777 B（17.1 MiB）**，仍在 20 MB 预算内。
+  总览 58/41/29 → 59/41/28（新增 T-B37，共 129 条）。
+
 ---
 
 ## C. 曲库
@@ -365,7 +408,7 @@
   **音频区间要按容器解析，不能只剥 ID3**：MP3/APE/WV 剥头尾标签即可；FLAC 要遍历 metadata block 链（`PICTURE` 可以大到几百 KB）；MP4 要遍历顶层 box 取 `mdat` 载荷；OGG 要跳过头部 packet。实测 FLAC 加 650KB 封面后，文件前 256KiB 全是封面数据，按"文件头尾"算出的指纹会跟着封面变。
   其余 17 种扩展名退化为整文件头尾，代价是改标签会改指纹（写进 DEPENDENCIES 的能力边界）。
   代价：文件中间音频数据的改动检测不到（头尾法本来就检测不到），对音乐播放器无影响。
-  扫描时机：设置页提供手动扫描按钮，另加「启动时扫描变更」开关（默认开）。不做文件系统监听——Windows 监听 8 万目录会出问题，Android 的 SAF 根本不支持。
+  扫描时机：设置页提供手动扫描按钮，另加「启动时扫描变更」开关（默认开）。不做文件系统监听——Windows 监听 8 万目录会出问题；Android 侧即使不用 SAF（现在确实不用，见 ARCHITECTURE §7），`FileObserver` 在 `/storage/emulated` 上也是 FUSE 层转发的、递归监听要自己铺满整棵树且对"别的进程改写文件"不可靠，收益不如每次启动跑一遍 `stat`（10 万文件 3.0 秒）。
   性能实测：纯 `stat` 枚举 10 万文件 3.0 秒；头尾各 256KB 指纹 0.5 ms/首；全量写库 10 万行 506 ms。**增量必须做到"文件没变就不算指纹"**，否则每次启动要读几十 GB。
 
 - [ ] 📐 **T-C05 扫描增量判断：低精度文件系统用 racy 保护**
@@ -516,7 +559,21 @@
   3. **父取消 + 子勾选 = 只扫那个子目录**（用户定案：允许子节点覆盖父节点）。
   4. **半选框**：节点生效状态是勾选但子树里有显式取消（或反之）→ 半选。两端都有现成三态组件：Qt `CheckBox { tristate: true }`（已实测，配合 `TreeView` + `TreeViewDelegate` 正常渲染三种状态）、Compose `TriStateCheckbox`。
   5. **树节点不入库**：展开时现读磁盘子目录（**包括隐藏目录**，用户定案），只列目录不列文件；磁盘新增子目录不需要任何同步动作。
-  6. **路径归一化两端不同**：Windows 分隔符统一 `/`、去尾部分隔符、**大小写不敏感**；Android 比的是**解码后的 SAF document id**（`primary:Music`），不是 `content://` URI 字符串。**（2026-12-04 修正）** Android 端实测后改成与 Windows 同一套规则：`/storage/emulated/0/Music` 这类真实绝对路径、大小写敏感（ext4/F2FS 不像 NTFS）。应用进程在 `READ_MEDIA_AUDIO` 下可以直接 `opendir`/`stat` `/storage/emulated/0`，不需要 SAF 树也不需要 document id，证据见 ARCHITECTURE §7。
+  6. **路径归一化两端完全相同**：`normalize_folder_path()` 统一分隔符 `/`、折叠重复分隔符、去尾部分隔符（`/` 根与 `D:` 除外）并**保留原始大小写**；比较用 `folder_path_key()` = 归一化后**把所有 ASCII 字母转小写**。两份实现（SQLite 分支 `core/src/library_folders.cpp:78` 与桩分支 `:365`）都没有平台条件编译。
+     **（2026-12-04 修正并真机核实）** 原先写的「Android 比的是解码后的 SAF document id」错了两处：一是曲库扫描根本不用 SAF（应用进程 `READ_MEDIA_AUDIO` 下直接 `opendir`/`stat` 真实路径，证据见 ARCHITECTURE §7）；二是「Android 大小写敏感」也是错的——`/storage/emulated` 是 `/dev/fuse`，实测 `stat` 对 `/sdcard/CaseProbe`、`/sdcard/caseprobe`、`/sdcard/CASEPROBE` 返回**同一个 inode**，`mkdir` 仅大小写不同的兄弟目录报 `EEXIST`，而 `ProbeÄ`/`probeä` 是**两个目录**（非 ASCII 不折叠）——正好是 `ascii_lower()` 的语义。实测表在 DATA_MODEL §2.8.1.1。
+     **边界（exFAT/ext4）**：这条规则只对曲库的扫描根成立（Windows 的 NTFS 卷、Android 的 `/storage/emulated/0/...`）。**外置卷由卡自己的文件系统决定**，`folder_path_key()` 不知道也不问：
+
+     | 文件系统 | 折叠？ | 与 `folder_path_key()` 一致？ |
+     | --- | --- | --- |
+     | NTFS（Windows 系统卷） | 折叠 | ✅ |
+     | FUSE emulated（`/storage/emulated`） | 折叠（仅 ASCII） | ✅ |
+     | **exFAT / FAT32**（多数 U 盘、大容量 SD 卡） | 折叠（规范如此） | ✅ |
+     | **ext4 默认**（无 `casefold`） | **不折叠** | ❌ |
+     | ext4 + `casefold` + `chattr +F` | 折叠（仅 ASCII） | ✅ |
+     | **F2FS 默认**（多数 Android `/data`） | 默认**不折叠** | ❌ |
+
+     不一致的后果是"两个键并成一个"（不是"一个键裂成两个"）：ext4 卡上的 `Drums` 与 `drums` 两个真目录会撞 `library_folders` 主键，勾一个等于勾两个。这是**故意接受**的近似：修正它要给 `LibraryFolderRules`、`LibraryFolderStore::set_checked`、`LibraryScanner` 三条路径加参数，还要从 `/proc/mounts` 推挂载点与 `casefold` 特性，只为修正一个病态情况；而 `Artist/Album/Track` 这类典型结构几乎不会出现仅大小写不同的兄弟目录，真出现了用户改名即可绕开。完整对照与理由在 DATA_MODEL §2.8.1.1。
+     **记录路径必须是 `/storage/emulated/0/...` 形式，不能是 `/sdcard/...`**：`/sdcard` → `/storage/self/primary` → `/storage/emulated/0` 是符号链接链，而 `normalize_folder_path()` **不解析符号链接**，同目录两种写法会得到两个键。
   7. **重复添加合并**：定位到树里已有节点并展开，不改勾选状态。有树之后不存在"两条并列路径互为父子"。
   8. **入口只有手动扫描**（`library.scan_on_start` 默认关）；添加目录后默认勾选。
 
@@ -544,9 +601,9 @@
   1. **树只列目录不列文件**；展开时现读磁盘子目录，**包括隐藏目录**（用户定案）。不做全盘预扫，展开即枚举。
   2. **三态**：勾选（含子树）/ 半选（子树里有例外）/ 未选。点父节点 → 整棵子树跟着变（数据上表现为清空子树内的显式设置后写入父节点）；点子节点 → 只改它自己，父节点自动变成半选或全选。
   3. **组件**：Windows 用 `TreeView` + `TreeViewDelegate` + `CheckBox { tristate: true }`（已实测可用）；Android 用 `LazyColumn` + 缩进 + `TriStateCheckbox`。**两端都不引入第三方树库**——树的核心只有懒加载与状态传播两件事。
-  4. **添加目录**：调系统目录选择器（Qt `FolderDialog`、Android SAF `ACTION_OPEN_DOCUMENT_TREE`）。重复添加时定位到已有节点并展开，不改勾选状态。
+  4. **添加目录**：调系统目录选择器。**Windows 用 Qt `FolderDialog`**（给出的就是真实绝对路径）；**Android 不能用 `ACTION_OPEN_DOCUMENT_TREE`**——SAF 返回的是 `content://` 树 URI，而扫描走的是真实绝对路径（ARCHITECTURE §7），两者对不上；Android 侧改用**应用内的目录浏览器**（从 `/storage/emulated/0` 起逐层 `opendir`，只列目录，勾选后写真实路径），与树本身的懒加载是同一段代码。重复添加时定位到已有节点并展开，不改勾选状态。
   5. **扫描按钮**在页面上，与树同页；扫描中显示进度与「终止」按钮（T-C14 第 14 条）。
-  6. 路径归一化按 T-C14 第 6 条（Windows 大小写不敏感、Android 用 SAF document id）。
+  6. 路径归一化按 T-C14 第 6 条（两端同一套：分隔符统一 + ASCII 大小写不敏感；真实绝对路径，不用 SAF document id）。
   7. 页面归属：设置页的「曲库」分项。与 T-B27（设置界面）一起做。
 
   **落地情况（2026-11-29）：** Windows 端已随设置页做完，见 T-H19。`apps/windows/library_controller.h/.cpp` 提供 `LibraryFolderTreeModel`（懒加载 `QAbstractItemModel`，只列目录、展开时现读磁盘、`CheckStateRole` 显式翻译成 Qt 的三态——`FolderCheckState` 的 partial=2 与 Qt 的 partial=1 数值相反，不能强转）与 `LibraryController`（扫描在 `std::thread` 里跑、进度经 `QMetaObject::invokeMethod` 回主线程、`addFolder`/`removeFolder`/`setFolderChecked`/`startScan`/`cancelScan`/`setScanOnStart`）。Android 端仍待做。
@@ -561,6 +618,15 @@
 
   **落地情况（2026-11-30）：** Windows 端已完成。`LibraryStore::clear_library(int& removed)` 在 `BEGIN IMMEDIATE` 里依次 `DELETE FROM tracks` / `albums` / `artists`，提交后**事务外**跑 `VACUUM`（VACUUM 不能在事务内；失败不上报——库已经空了，只是文件还胖）。`LibraryController::clearLibrary()` 成功后 `reload()` 并重查曲目表。设置页「清空曲库」行去掉 TODO 标记，按钮走手写遮罩二次确认（正文写明「会删除 N 首、不删源文件、文件夹/播放列表/队列/评分/播放历史都保留、下次扫描会重新登记、十万首约一分钟」）。
   **实测踩到一个真 bug**：`DELETE FROM tracks` 有外键级联，SQLite 需要语句日志，而语句日志默认写到 `%TEMP%`；本机 `%TEMP%` 在沙箱里不可写 → `DELETE FROM albums` 这一步报 `IoError: unable to open database file`，而前面已经删掉 `tracks`，**留下半个空库**。修法是在 `kLibrarySchema` 开头加 `PRAGMA temp_store = MEMORY;`（语句日志进内存，这个规模的库只占几页）。这条对正式安装环境同样有价值：受限用户配置、只读 TEMP、磁盘满都会命中同一个失败。诊断方式：在每条 `exec_sql` 后打 `ok()`/`message()`，立刻定位到是第几条语句失败。
+
+- [x] **T-C17 指纹算法：保留 SHA-256，不换 xxHash / CityHash**（2026-12-04 定案，🧑 你提的问题）
+  实测（同一台 arm64 真机、8 MiB 热缓冲、`-O2`）：SHA-256 自写纯标量 **194.7 MB/s**（指纹实际读的 512 KiB 窗口 3.19 ms）、xxHash64 自写 **7875.4 MB/s**（0.09 ms）、CRC32 表法 334.3 MB/s（1.40 ms）。**快了 40 倍，仍然不换**，四条理由按重要性排：
+  1. **只在第一次见到文件时算。** 之后靠 T-C05 的 `(size, mtime, fp_verified_at)` 判据，根本不读文件。1647 首全量重算 5.3 秒，一次性成本，不随曲库使用增长。
+  2. **它是曲库主键。** 换算法 = 全库指纹作废，`tracks` / `track_ratings` / `play_history` / `play_stats` 全部按指纹关联的行失去锚点，`docs/DATA_MODEL.md` §4 的整套论证也要重写。省 5 秒不值得这个迁移。
+  3. **碰撞后果不对称。** 非加密哈希碰一次就把两首不同的歌合并成一条曲目——那是数据损坏，不是显示错误。曲库主键正需要"不需要讨论"的性质。
+  4. 自写 SHA-256 只有约 150 行、零依赖（`core/src/sha256.cpp`），所以"加密哈希更重"在这里不成立：不能为它拉 OpenSSL，而 `av_sha_*` 在 avutil 里，为它拖进 25 MB 不值。
+  **将来真需要更快**：并行（8 核 × 195 MB/s）或换 CPU 的 `sha2` 指令（ARMv8 有，`/proc/cpuinfo` 实测本机支持），**不换算法**。完整论证与实测表在 [DEPENDENCIES.md](DEPENDENCIES.md) §3.1。
+  总览 54/41/30 → 55/41/30（新增 T-C17，共 126 条）。
 
 ---
 
@@ -1155,12 +1221,12 @@
   **未做**：外观/播放模式/输出/备份/其他/关于六节的真实功能（已列 TODO）；Android 端设置多页面层级；「清空曲库」（T-C16）。
 
 - [x] **T-H20 主界面重排：左栏分类导航 + 曲目表 + 星级列**（2026-11-30）
-  按你给的草图（见 [WindowsUI.md](WindowsUI.md)）把主界面从「大幅封面 + 底部播放条」改成「左栏导航 + 右栏曲目表」。七列：标题 / 艺术家 / 专辑 / 年份 / 星级 / 格式 / 时长。
+  按你给的草图（见 [WindowsUI.md](WindowsUI.md)）把主界面从「大幅封面 + 底部播放条」改成「左栏导航 + 右栏曲目表」。七列：标题 / 艺术家 / 专辑 / 年份 / 评分 / 格式 / 时长。
   **新增 QML**：`LibraryNav.qml`（左栏，三段：九个分类 → 四个页面 → 设置；宽度 2026-11-30 改为默认 200 px、可拖 160–340、随窗口几何持久化）、`TrackTable.qml`（手写表格，不用 `TableView`）。`Main.qml` 整体重写，删掉旧的 `sidebarVisible`/`sidebarPage`/`artworkArea`/`ToolBar` 整套。
   **不用 `TableView` 的理由**：它要带整套 QtQuick.Controls 模型 API 且每格一个 delegate，而本表每行一个 `Row` 就够；行高 26 px 让 420 px 高的窗口仍能显示十几行。顺带天然避开 `TreeViewDelegate` 行背景在深色底上算成近黑的那个坑（T-H19 缺陷 1）。
   **列宽只有一处来源**：`TrackTable.qml` 的 `columns` 数组 + `columnWidth(index)`，表头与每行都调它。此前行 delegate 自己写死了一套合计 1.07 的系数而表头用 1.00，两者差 7%，表头与行永远错位、最后一列被挤出窗口——这是本轮靠截图发现的真实缺陷。
-  **窄窗口降列**：窗口最小 720 px，左栏占 200（可拖到 340）后只剩约 400–490。先给四个必备列（标题/艺术家/专辑/时长）各留 `min`，剩余空间按比例分；不够时按 `drop` 顺序放弃 格式 → 年份 → 星级。理由：宁可少一列，也不要一列只剩「2..」，更不能把所有列一起挤薄把时长推出右边界。已在 724×500 验证：格式列消失、时长完整。
-  **评星级**：五颗星，实心=已得分、空心=未得（不用五颗实心灰星，那会被读成「五星」）。点第 N 颗给 N 星，点当前值清零。0–5 存 `track_ratings`，键是 `fingerprint` 而非 `track_id`，文件移动或库重建后评分不丢。
+  **窄窗口降列**：窗口最小 720 px，左栏占 200（可拖到 340）后只剩约 400–490。先给四个必备列（标题/艺术家/专辑/时长）各留 `min`，剩余空间按比例分；不够时按 `drop` 顺序放弃 格式 → 年份 → 评分。理由：宁可少一列，也不要一列只剩「2..」，更不能把所有列一起挤薄把时长推出右边界。已在 724×500 验证：格式列消失、时长完整。
+  **评分**：五颗心，实心 `❤`（U+2764）=已得分、空心 `♡`（U+2661）=未得（不用五颗实心灰心，那会被读成「满分」）。点第 N 颗给 N 分，点当前值清零。0–5 存 `track_ratings`，键是 `fingerprint` 而非 `track_id`，文件移动或库重建后评分不丢。
   **两个 QML 踩坑**：①内层 `Repeater { model: 5 }` 的 `model` 会遮蔽轨道模型，行 delegate 需加 `readonly property int rowRating: model.trackRating` 供内层引用；②`z` 只在同一父级内排序，星级格若与覆盖整行的 `MouseArea` 不同父级，`z` 再大也拿不到点击——必须把命中的 `MouseArea` 声明成整行 `MouseArea` 的**同级兄弟且放在它之后**。
   **`PlaylistPanel.qml` 的 8 条 TypeError**：启动时 `playlists.*` 在控制器就绪前被求值。根节点加 5 个空安全镜像属性（`listModel`/`itemModel`/`listAvailable`/`listError`/`listName`），8 处绑定改用它；方法调用不改（只在交互处理器里跑，那时控制器一定已就绪）。
   总览 36/41/31 → **37/41/31**（新增 T-H20，共 109 条）。
@@ -1241,6 +1307,39 @@
   **两个必须记住的约束**：①`ListModel` 的 role 集合由第一次 `append` 定死，之后每行必须带齐同一组 role，否则报错而不是取默认值——所以行对象统一由 `rowObject()` 构造；②role 不能叫 `id`，与 QML 的 id 属性冲突，曲目 id 的 role 改叫 `trackId`，delegate 里 `required property` 逐个声明 role 而不是读 `modelData`（`ListModel` 的 delegate 没有 `modelData`，且 required 属性也更快）。
   **验证**：编译无 error/warning；13 个测试全绿；启动日志 0 行；临时程序化展开验证 insert 路径渲染正确后已移除插桩。**闪烁是否消失需要你点一下确认。**
   总览 45/41/30 → **46/41/30**（新增 T-H28，共 117 条）。
+
+- [x] **T-H29 图标：一律从 Material Symbols 取，不引入图标库**（2026-12-04 定案，🧑 你问的方向）
+  **规则**：需要哪个图标就 vendor 哪个字形，不引入任何图标库依赖。三条理由：①`material-icons-core` 只有 46 个图标，**没有 pause / album / library**，播放页第一屏就撞墙；②`material-icons-extended` 为三个字形多几 MB（同 [DEPENDENCIES.md](DEPENDENCIES.md) §2 第 3 问）；③图标库的更新节奏和设计规范不同步，是长期负债。现在手写的 3 个 `ImageVector` 在 `apps/android/app/src/main/java/com/musicplayer3/ui/Glyphs.kt`，路径就是 Material Icons 官方路径。
+  **为什么是 Material Symbols 而不是 Lucide / Phosphor**：它们与 M3 不是同一套几何——前者是描边风格、独立设计语言，混进 M3 界面里像贴上去的。图标要"看起来是系统的一部分"，几何必须同源。
+  **重新评估阈值**：需要 20 个以上图标时再看引入一个库是否划算（那时省下的是手工路径，不是体积）。
+  总览 55/41/30 → 56/41/30（新增 T-H29，共 127 条）。
+
+- [x] **T-H30 UI 文档拆成 WindowsUI.md 与 AndroidUI.md**（2026-12-04，🧑 你指出「和 Android 端完全不能兼容」）
+  你指出原 `docs/UI.md` 是照着 Windows 端写的，Android 端没法照它做。**这不是措辞问题而是结构问题**：两端信息架构相同（[ARCHITECTURE.md](ARCHITECTURE.md) §9 ②）、容器不同（左侧常驻侧栏 vs 底部四入口），把两套布局塞进一份文档，每一段都得先声明"这是哪一端"，读的人还要自己筛。
+  现在 `docs/WindowsUI.md` 只管桌面（草图、左栏三段分工、曲目表列宽与右键菜单、分组浏览、空状态），`docs/AndroidUI.md` 只管手机（文件划分、四入口、迷你播放器、播放页按纵横比两套布局、封面圆角用 `MaterialTheme.shapes.extraLarge` 而不是 `Theme.radiusArtwork` 的 18 px——18 是桌面 96 px 缩略图的测量值，同数字放在 300 dp 正方形上几乎看不出圆角）。两份文档互相链接，**共同的上位规则（设计语言、导航、动态取色）仍只在 ARCHITECTURE §9 一处**，不复制——复制出来的第二份迟早和第一份不一致。
+  同步改过的引用：`README.md` 文档表、本文件原来的 `docs/UI.md` 链接、以及 `core/include/mp3/library.h:110,119`、`core/src/library.cpp:227`、`apps/windows/library_controller.h:326,333` 五处 C++ 注释。
+  总览 56/41/30 → 57/41/30（新增 T-H30，共 128 条）。
+
+- [x] **T-H31 评分改成 ❤、Android 主界面按手写草图重写**（2026-12-05，🧑 你给的草图与两条决策）
+  **Windows**：评分字形 `★/☆` → `❤/♡`，分类与列头「星级」→「评分」。**选 `❤`(U+2764) 而不是 `♥`(U+2665) 是实测**：11 px 下 `❤` 宽 11.0 px、`♡` 宽 7.3 px，五颗共 61 px 正好放进 62 px 的最小列宽；`♥` 只有 6.5 px，五颗挤成一条线。两者都单色（可被 `color` 染色）、都来自 Microsoft YaHei UI，字体族数不变（217 → 217），不触发 `U+266F` 那次字体扫描灾难。顺带修了悬停命中没算单元格 `leftMargin` 导致第 5 颗热区偏移。
+  **Android 主界面**：`ui/HomeScreen.kt`（约 560 行）取代旧 `PlaybackScreen.kt`（后者只留 `formatClock()`，改名 `ui/Format.kt`）。封面 `weight(1f)`、曲名、❤ 评分行、四个次按钮（各带下拉菜单）、走带、进度条、时间行（已播放 / `当前 / 总数` / 时长）。**❤ 未评分只显示一颗空心，向右拖拽按手指落点算分**（拖过第 5 颗仍算 5，拖到最左算 1 而不是 0，再点同值清零）；用单手势覆盖整行而不是五个可点区域——五个 20 dp 目标在 4.7 寸屏上互相抢点击，而拖拽本身是连续动作。**❤ 真的写库**（`nativeLibrarySetRating` → `LibraryStore::set_track_rating`），实测拖出 4 颗后 `track_ratings` 里 `rating=4`，主界面与曲库页共用同一份数据。
+  **导航重构**：`destination` 类型改为 `Destination?`，**`null` 就是主页**——主页是「你在的地方」不是「你去的地方」，列进底栏会让底栏一启动就有亮着的选中项、返回键的含义也会变成「回第一个 tab」。`BackHandler(enabled = destination != null) { destination = null }`；底栏五项（曲库/播放列表/均衡器/播放历史/设置）**永远没有选中态**。删掉「搜索」入口，搜索框进 `LibraryScreen` 的标题行（与桌面一致：搜索只作用于曲目表，不是并列入口）。五个新图标（上一首/下一首/随机/列表/均衡器/历史/定时/心形）手写进 `Glyphs.kt`——实测解包 `material-icons-core-release-api.jar`，它只有 49 个图标，没有 QueueMusic/Equalizer/History/SkipNext。
+  **能力补齐**：①`CorePlayer` 加 `handleSetRepeatMode`/`handleSetShuffleModeEnabled` + `getState()` 的 `setRepeatMode`/`setShuffleModeEnabled` + `AVAILABLE_COMMANDS` 四项，并在 `tick()` 判到 `STATE_ENDED` 时按 repeat/shuffle 自动推进下一首（**此前队列形同虚设**：播完就停，不会自动下一首）；**shuffle 自己在 `handleSeek` 里改索引，不交给 Media3 的 `ShuffleOrder`**——实测 `SimpleBasePlayer$PlaylistTimeline.getNextWindowIndex` 全部委托给 `Timeline` 默认实现，这个时间线不感知 shuffle，next/previous 永远顺序。②`PlaybackViewModel`/`PlaybackConnection` 队列化：`playQueue(tracks, startIndex)` + `playNext()`/`playPrevious()`/`cycleRepeatMode()`/`toggleShuffle()`，点曲目行 = 从这首开始并继续（此前 `openUri` 只播单曲）。③`LibraryViewModel` 加搜索词 + 150 ms 防抖 + `setRatingById`（主页只知道 session 带来的 trackId，不持有 `LibraryTrack` 值）。
+  **一个必须记下的 bug**：`PlaybackViewModel` 的状态采集器原来整体 `_state.value = latest.copy(...)`，每次 20 Hz 位置 tick 都会把刚按的 ❤ 冲回旧值；改为 `_state.update { current -> latest.copy(rating = if (latest.trackId == current.trackId) current.rating else latest.rating, ...) }`。
+  **手势**挂在封面上而不是全屏：屏上还有进度条，横向拖必须能区分「拖进度」与「切歌」。下滑队列/上滑歌词阈值 64 dp，左滑下一首/右滑上一首阈值 96 dp（横向有竞争者所以更大）。队列页与歌词页还没建，两个手势暂时跳「曲库」。
+  **睡眠定时归 ViewModel 不归 service**：它是「这次聆听」的承诺，显示倒计时的屏就是做承诺的屏；到点只 `pause()` 不 `stop()`，好让通知栏播放键仍可用。用协程 `delay(1000)` 递减而不是墙钟 deadline——doze 后墙钟比较会在手机唤醒的瞬间触发，把用户正在听的音乐暂停。
+  **验证**：`gradle :app:assembleDebug` 成功、装机后主页/曲库页/队列播放/❤ 拖拽全部截图确认；logcat 无 FATAL。真机 1080×2400 坐标：底栏「曲库」≈(100,2280)、曲目第 3 行 ≈(300,540)、迷你条 ≈(300,2090)、❤ 行 y≈1460。
+  文档同步：`docs/AndroidUI.md` 重写（主页与五入口、主界面、手势三节，文件划分表更新）、`docs/WindowsUI.md`（评分列与 ❤ 理由）、本文件 T-H20 的「星级」措辞。
+  总览 59/41/28 → **60/41/28**（新增 T-H31，共 130 条）。
+
+- [ ] 📐 **T-H32 Android 下一版界面：照参考图逐像素复刻**（2026-12-06，🧑 你调试时量出的规格）
+  你在调试期间把五张参考截图逐像素量了一遍，写成 `docs/AndroidUI-1.md`（453 行），并明确「需要跟踪，我们之后要参考这份文件写UI」。**这份文档是施工图，代码还没写**——现在手机上跑的还是 T-H31 那套 M3 紫色 + 五入口 + 主页即播放页。
+  **与现有实现的三处根本差异**（不是换配色，是换结构）：①**底栏四个入口**（媒体库/均衡器/搜索/更多）而不是五个，正在播放页**由迷你条点开**、`BackHandler` 关掉，不是启动即主页；②**暖棕桃色**（`BrownBackground #6A3B03` / `Peach #FDB875` / `BrownStrip #4B2800`），`MusicPlayerTheme` 只有一个 `darkColorScheme`、无浅色镜像、无种子色、动态取色关闭；③**心形点击循环** `rating = (rating + 1) % 6`（0→1→…→5→0），不是 T-H31 的拖拽打分。
+  **量出来的关键数字**：参考分辨率 1080×2400、density 454 dpi → **2.8375 px/dp**，屏幕逻辑尺寸 380.6×845.8 dp；`sp ≈ 字墨高度(px) / 2.8375 / 0.72`；底栏高 58 dp、图标 26 dp、四等分每格 95.2 dp；走带上一首/下一首 54 dp 圆、播放键 **90 dp 圆角方形（半径 27 dp ≈ 边长 30%）**；封面全宽减 24 两侧、`aspectRatio(1f)`、圆角 14 dp。
+  **两条硬约束**：①**系统字号缩放钉死为 1.0**（`CompositionLocalProvider(LocalDensity provides Density(density, fontScale = 1f))`）——每个位置都是固定像素，跟随系统字号会把 28 sp 标题撑到行外，代价是辅助功能字号对本 App 无效；②**波形条不做**（参考图底部那排竖条），按你要求留空。
+  **还没接引擎的部分**（文档 §11 列全）：均衡器十个频段、增益/音调/压限、平衡/扩展立体声、变速/单声道、混响六参数、低音/高音——`core/` 里根本没有 DSP 实现，不是没接线。另有两条数据层缺口：`nativeLibraryTracks` 把 `TrackQuery.filter` 写死 `All`、`sort` 写死 `Title`，所以「最高评分/最近添加」这类排序 Kotlin 侧不可达；`LibraryStore::load_groups` 有 C++ 实现但没 JNI 绑定，所以「艺术家专辑」打不开。
+  **参考图不入库**：`.gitignore` 的 `参考图*/` 挡着（别人的 App 截图，不入 GPL 仓库），`AndroidUI-1.md` 开头已写明「这五张不在仓库里，本文记的是量出来的数字，没有图也能照着写代码」。
+  总览 60/41/28 → **60/41/29**（新增 T-H32，共 131 条）。
 
 ---
 
@@ -1362,3 +1461,8 @@
 | 2026-12-04 | **后台播放与 Media3 会话**（新增 T-B32）：播放器从 `PlaybackViewModel` 搬进 `PlaybackService : MediaSessionService`，界面改经 `MediaController` 连服务——原来换 App/熄屏就停播不是 bug 而是放错了地方，ViewModel 随界面销毁。新增 `CorePlayer : SimpleBasePlayer`（只实现 `getState()` + 若干 `handle*`，把 play/pause/seek/位置转发给 `NativePlayer`）、`PlaybackConnection`（`MediaController` 封装，界面与播放器之间唯一的路径）。三个设计点：①`getState()` 在主线程同步调用，引擎方法全是 `suspend` 排在单线程 executor 上，所以读自己缓存的状态而不是去问引擎；位置用 `PositionSupplier` 从锚点外推，否则进度只在 `invalidateState()` 时跳、要 20 Hz 失效就等于 20 Hz 重建通知。②50 ms ticker 不是优化而是引擎要求——core 只有被 `poll()` 才察觉换轨，熄屏时也得有人 poll，这才是服务保活的实质；换轨判定沿用「`position >= duration - 250 ms`」，不能只看 `is_playing()` 变假，用户暂停和自然结束在那上面长得一样。③`availableCommands` 只声明有 handler 的命令，多写一个 Media3 就派给默认空实现、界面以为成功而状态不变。音量交给系统流不转发引擎，否则手机音量键动的是 App 内音量且熄屏失效。**一个把功能全废掉的 bug**：`openFileDescriptor(...)?.use { player.openFd(...) } ?: "这个文件打不开"`——`openFd` 成功时返回 null、失败才返回错误串，于是每次成功打开都被当成失败，表现是「所有文件都打不开」；修法是把两层 null 分开（描述符 null 是系统拒绝，`openFd` null 是成功）。Manifest 加 `FOREGROUND_SERVICE`/`FOREGROUND_SERVICE_MEDIA_PLAYBACK`/`POST_NOTIFICATIONS` 与 `foregroundServiceType="mediaPlayback"`，当时没有存储权限（SAF 播放单个文件不需要；曲库扫描后来补了 `READ_MEDIA_AUDIO`，见 T-B34）；顺带做 Android 13+ 通知权限的首次启动请求，拒绝只损失通知栏、服务与锁屏不受影响。真机验证（vivo V2157A / Android 14）：出声、HOME 后 `PLAYING` 且位置继续增长、`isForeground=true types=00000002`、熄屏 8 秒 `mWakefulness=Asleep` 仍继续、`KEYCODE_MEDIA_PLAY/PAUSE` 与通知按钮双向可控、锁屏显示标题进度、重开 App 从服务恢复。总览 50/41/29 → 51/41/29（新增 T-B32，共 121 条） |
 | 2026-12-04 | **手机版 UI 骨架**（新增 T-B33）：`AppShell` 四入口 M3 `NavigationBar`（库/播放/搜索/设置）+ 迷你播放器 + `Destination` 枚举 + 手写 `Glyphs.kt`；`PlaybackScreen` 重写为 `PlayerScreen`。**只有「播放」是真的**，其余三项带说明文字的占位——曲库扫描是下一个里程碑，四个空壳同时存在会看起来像坏了。迷你条在三个非播放页出现、播放页不出现（那一页本身就是大号版本，重复是噪音）。**第一版横屏重叠的根因**：按「固定高度堆叠 + `weight(1f)` 封面」写，横屏固定部分超过可用高度，`weight` 只分配剩余空间、剩余为负不会救你；重写为 `BoxWithConstraints` 按**纵横比**分支（不是宽度阈值——耗尽的是垂直空间，600 dp 平板竖屏放得下堆叠而 480 dp 手机横屏没有那个高度），横屏封面在左控件在右，竖屏封面 `weight(1f)` 排在控件之前（短屏先缩封面而不是把播放键挤出屏幕）。封面圆角走 `MaterialTheme.shapes.extraLarge` 而非 `Theme.radiusArtwork` 的 18 px（18 是桌面 96 px 缩略图的测量值，同数字在 300 dp 正方形上几乎看不出圆角）。播完按钮变「重播」：`isPlaying == false` 同时涵盖暂停与播完，故 `PlaybackUiState` 单列 `ended`。三个传输字形手写（`material-icons-core` 仅 46 个图标、无 pause/album/library，`extended` 为三个字形多几 MB 不划算）。真机验证竖屏四页与横屏双布局均正常。总览 51/41/29 → 52/41/29（新增 T-B33，共 122 条） |
 | 2026-12-04 | **Android 构建前提：APK 体积修复 + vendored SQLite + 时区分支**（新增 T-B34）：**①APK 一直超预算的根因是配置 bug**——`build.gradle.kts` 把 `packaging { jniLibs { keepDebugSymbols += "**/*.so" } }` 写在 `debug {}` 块里，但那是全局 packaging 选项，release 因此也背了 6.64 MB 的 `.debug_*` 段（`libmp3jni.so` 7,846,960 B vs strip 后 1,205,936 B）。三组对照实测：原状 release APK **21,047,433 B**、删掉该块 **14,313,609 B**、恢复复核又回 21,047,433 B，所以此前记录的「19,139,082 B」是更早一次构建。改用 `ndk { debugSymbolLevel = "FULL" }`（debug/release 各写一份），符号走 `native-debug-symbols.zip`（1.76 MB）不进 APK；debug APK 31.0 MB → 23.1 MB。**②SQLite 必须 vendor**：NDK 28.2 的 sysroot 无 `sqlite3.h`/`libsqlite3`，`/system/lib64/libsqlite.so` 是平台私有 ABI；vendor 官方 amalgamation 3.54.1（`sqlite3.c` 9.58 MB + `sqlite3.h` 696 KB）到 `third_party/sqlite/`，编成独立 target `mp3_sqlite`（C 代码不能混进带 `-Wold-style-cast` 的 C++ 库），arm64 链入后 `.so` +831,008 B、release APK 15,788,169 B。**③`SQLITE_OMIT_VIRTUALTABLE` 是个陷阱**：它隐含 `SQLITE_OMIT_ALTERTABLE`，砍掉 `sqlite3AlterRenameTable` 等实现，但 amalgamation 预生成的 parser 动作表仍无条件调用它们（`sqlite3.c:185843` `case 292` 无守卫）→ 链接期一长串 undefined symbol；正确 omit 要重新生成 parser，不值 70 KB。另有一串 `SQLITE_OMIT_FTS3/4/5`、`SQLITE_OMIT_RTREE` 等 `-D` 在 `sqlite3.c` 里 grep 计数为 0（都是 opt-in 的 `SQLITE_ENABLE_*`），是空操作。**④Android 的 libc++ 没有 C++20 时区库**：`current_zone()` 编译失败，加 `#if defined(__ANDROID__)` 分支用 bionic `localtime_r` + Hinnant `days_from_civil()`。**验证**：真机静态探针（vendored `sqlite3.c` + 完整 `kLibrarySchema`）11 项全过，含外键级联、`play_history` 部分索引、`v_stats` 视图；探针两个坑——`sqlite3.c` 必须用 C 编译器单独编（clang++ 直编报 `redefinition of 'sqlite3WhereTrace'`）、`/data/local/tmp/*.db` 在 `run-as` 下不可写必须用 `files/` 内相对路径。Windows 端仍走 pkg-config、13 个测试全绿。总览 52/41/29 → 53/41/29（新增 T-B34，共 123 条） |
+| 2026-12-04 | **四项定案，无新代码**：①**图标**一律从 Material Symbols 取、用哪个 vendor 哪个，不引入图标库（新增 T-H29；`material-icons-core` 只有 46 个图标、没有 pause/album/library）；②**指纹保留 SHA-256**，实测 xxHash64 快 40 倍（7875.4 vs 194.7 MB/s）仍不换，因为只在首见文件时算、它是曲库主键、碰撞等于数据损坏（新增 T-C17，论证进 DEPENDENCIES §3.1）；③**Android 增量判据用 `stat()`**，`GENERATION_MODIFIED` 被实测否决——`touch` 不改内容也 +2（假阳性），直接改写文件不发广播则两列都不变（假阴性会静默漏歌）（新增 T-B36，证据表进 ARCHITECTURE §7）；④**UI 文档拆成 WindowsUI.md 与 AndroidUI.md**，两份互链、共同规则仍只在 ARCHITECTURE §9（新增 T-H30）。另新增 T-B35（Android 曲库扫描接线，未开始）。总览 53/41/29 → 57/41/30（新增 5 条，共 128 条） |
+| 2026-12-04 | **扫描器拆成枚举 + 登记两半，路径归一化规则按真机核实改写**（T-B35 第一步完成，无新条目）：把 `LibraryScanner::scan()` 拆成 `enumerate()`（只有枚举，产出 `std::vector<ScannedFile>`，零写入）+ `ingest()`（核对 + 登记 + 刷新 `has_local_file`，吃一份外部给的列表），`scan()` 变成两者串联、行为不变。`ScannedFile` 提到公开头文件，只有 `path`/`folder`/`name`/`size`/`mtime_ms` 五个字段。**为什么拆**：SAF 的 `ContentResolver.query()` 只能在 Kotlin 调，有了 `ingest()` 就是「Kotlin 打包一份列表 + 一次 JNI 调用」，没拆就得在 Kotlin 复制核对与登记两趟、且没人会去同步两份实现。**拆分处必须保留的一个细节**：枚举被取消时 `scan()` 直接返回、绝不把半份列表交给 `ingest()`——ingest 第一步是把所有 `present` 置 0，半份列表会把没走到的文件全记成缺失，`test_scan_cancel_leaves_library_intact` 靠的就是这一道拦截。新增 4 组共 21 个断言（`test_enumerate_does_not_write` / `test_ingest_accepts_an_external_list` / `test_scan_equals_enumerate_then_ingest` / `test_ingest_without_open_is_an_error`），13 个测试可执行文件全绿。**另有两条断言被删掉并注明原因**：「同一份外部列表 ingest 两次必须零变化」不成立——`register_file()` 内部自己 `stat()` 得到精确 size/mtime，与测试用 `std::filesystem::last_write_time()` 换算的毫秒值可能差一个舍入而被当成内容变了；等价性保证改由 `test_scan_equals_enumerate_then_ingest` 承担（那份列表来自 `enumerate()`，与存储行是同一次 `stat()`）。**同时把「Android 大小写敏感」这条错描述按真机实测改掉**：`stat` 对 `/sdcard/CaseProbe`/`caseprobe`/`CASEPROBE` 返回同一 inode 1858188、已有 `FooTest` 时 `mkdir /sdcard/footest` 报 `EEXIST`、而 `ProbeÄ`/`probeä` 是两个不同目录（非 ASCII 不折叠）——正好是 `folder_path_key()` 无条件 `ascii_lower()` 的语义，`/storage/emulated` 是 `/dev/fuse` 且 `grep -c casefold /proc/mounts` = 0，折叠由 FUSE 层做；同一台机器的 `/data`（ext4）确实敏感，但曲库永远不扫 `/data`。**并把外置卷的边界写明白**（你要求）：一致的是 NTFS / FUSE emulated / **exFAT、FAT32**，不一致的是 **ext4 默认（无 `casefold`）与 F2FS 默认**；不一致的后果是「两个键并成一个键」（ext4 卡上 `Drums`/`drums` 两个真目录撞 `library_folders` 主键，勾一个等于勾两个），接受理由与「典型 `Artist/Album/Track` 结构不会出现、真出现改名绕开」一并写入。文档同步：`DATA_MODEL.md` §2.8 设置（`library.scan_method` 的 `direct`/`saf` 两种方式都落到同一个 `ingest()`）、§2.8.1.1 整体重写（实测表 + 七行文件系统对照表 + 适用边界）、§2.8.2 新增「这个分界也是 API 的分界」（三行接口表 + 为什么拆 + 取消语义）；`ARCHITECTURE.md` §7 新增 ④（枚举是可替换的一层）⑤（路径比较规则与边界）；`TODOLIST.md` 的 T-B35「还没定、要先拍板的」整段替换成「拍板结论」（含批量传输的结论：扫描这条路每文件零次 JNI 交叉、1647 条路径约 100 KB，真正按文件计的成本是 `compute_fingerprint` 3.19 ms/首 + TagLib + 每新文件一个 `BEGIN IMMEDIATE`/`COMMIT`，可优化项是合并事务而不是合并传输；批量数组真正的用武之地是 `nativeLibraryTracks(h, offset, limit)` 一次一页 200 行）、T-C14 第 6 条重写 + 六行边界表、T-C15 第 6 条同步。总览不变（仍 57/41/30，共 128 条） |
+| 2026-12-04 | **Android 曲库扫描接线完成（T-B35）**：从 JNI 到界面整条链路打通，真机验证 1647 个文件 → 1643 首进库、列表真实渲染、点行播放正常。**JNI 层**（`apps/android/app/src/main/cpp/jni_bridge.cpp` 392 → 约 900 行，导出符号 17 → 29）新增 12 个 `nativeLibrary*`：`Open/Close/SetFolder/Folders/ListDirectories/Scan/CancelScan/ScanProgress/ScanResult/ScanError/Tracks/TrackCount`。内部 `struct LibraryHandle` 持有**三个独立连接**（扫描器给扫描线程、文件夹 store、曲目 store 给调用线程），理由同桌面端：扫描持写锁数秒，浏览不能堵在后面，WAL 让读者并行。进度用 `std::atomic` 快照轮询而非 JNI 回调（`ScanProgressFn` 从扫描线程触发，回调要 `AttachCurrentThread`）。数组用扁平固定步长（`String[]` + stride 16）而非每行一个 Java 对象——对象方案要 `FindClass` + `NewObject` + 16 次 `Set*Field`，类名只能运行时查，和「没有头文件生成器」是同一类 bug。目录浏览器自己写 POSIX `opendir`/`readdir`/`stat`，不用 `core/src/fs_util.h`（私有头、无安装规则、跨目录 include 脆）。**Kotlin 层**新增 `audio/LibraryRepository.kt`（独立单线程 `mp3-library`，优先级 `NORM_PRIORITY` 低于播放器：扫描抢 CPU 可以、抢解码器不行；库落 `getDatabasePath("playlists.db")` 且自己 `mkdirs()`）、`ui/LibraryViewModel.kt`（200 ms 轮询、分页 200 行）、`ui/LibraryScreen.kt`（标题行 + 扫描条 + 曲目列表 + 文件夹对话框 + 目录浏览器 + 溢出菜单）；`MainActivity.kt` 加 `READ_MEDIA_AUDIO` 运行时请求；`CorePlayer.openCurrentItem()` 加 `file://` 分支；「选文件」移进曲库。**两个真机踩到的坑**：①**Android 构建没有 `MP3_HAVE_TAGLIB`**（NDK 无 pkg-config），`read_metadata()` 返回 `NotSupported` 而 `LibraryStore::register_file()` 把它当致命错误 → 1647 个文件全进 `failed_files`、`new_files` = 0、扫描「成功」但一首没进库；这同时是**契约违反**（ARCHITECTURE §6 承诺「元数据为空，仍可播放」）→ 修 `register_file()` 让 `NotSupported` 降级为空元数据、其余错误照旧。②**重扫不会补元数据**：`ingest()` 只在 size/mtime 变了才重登记，所以必须先清 `tracks`/`track_files`（保留 `library_folders`）再扫。**新增 FFmpeg 元数据后端** `core/src/backend/ffmpeg/ffmpeg_metadata.{h,cpp}`：Android 已为解码链了 FFmpeg，`AVFormatContext` 的 `AVDictionary` 里就有标签（ID3v2 / Vorbis comments / iTunes atoms），「打开、读字典、关闭」，不解码任何包；`core/src/metadata.cpp` 改为 **TagLib 优先 → FFmpeg 兜底 → 都无则 NotSupported**。封面该后端不读（内嵌图是 video stream，取一张要整包解码），`read_cover()` 继续报 `NotSupported`、UI 回落音符字形。两个后端的 `leading_int()` 规则刻意一致，否则同一曲库在两端排序不同。**数据核对**：1643 首 vs 1647 文件，差的 4 是 4 首曲目各有 2 个文件、指纹相同被正确去重合并（`track_files` 仍 1647 行）；`duration_ms = 0` 的行 0 条。**取证技巧**：设备无 `sqlite3`，拉库必须 `adb exec-out run-as ... cat`（`adb shell` 的 CRLF 会破坏 WAL）且必须连 `playlists.db-wal` 一起拉，否则读到空壳。文档同步：`docs/AndroidUI.md` 新增「曲库扫描」整节（扫描按钮禁用语义、目录浏览器为何不用 `ACTION_OPEN_DOCUMENT_TREE`、`/storage/emulated/0` 而非 `/sdcard` 的原因、点目录排最后、进度条只在登记阶段显示百分比）+ 文件划分表加 3 行 + 改写「四个入口」与「选文件按钮」两节。`AndroidManifest.xml` 顶部注释那项经核实已在上轮完成、作废。总览 57/41/30 → 58/41/29（T-B35 完成，共 128 条） |
+| 2026-12-05 | **两端统一用 TagLib，删掉 FFmpeg 元数据后端**（新增 T-B37）：T-B35 时为让 Android 曲库读到标签，临时加了一个 `AVDictionary` 后端；它读得出来但写不回去（T-B07 编辑标签要用），而且同一份文件在两端由两套解析规则给出标题/音轨号，一旦分叉就是「两端各自都『对』」的 bug。你选了方案 1，两端都用 TagLib。**接入**：TagLib 2.3.2 源码 vendor 进 `third_party/taglib/`（3.4 MB，含硬依赖 `3rdparty/utfcpp/` 4.0.6），`core/CMakeLists.txt` 用 `add_subdirectory` 编静态库；Windows 侧不动（仍 pkg-config 取 MSYS2 的 2.3.2）。**五个接入细节**：①`BUILD_TESTING` 必须 `CACHE ... FORCE` 关掉——TagLib 顶层 `include(CTest)` 会把它重新置 ON；②`tag` 目标只有 `INSTALL_INTERFACE` 的 include（`taglib/CMakeLists.txt:537-540`），而公开头散在 30 个子目录、源码却按安装后的平铺形式 `#include <taglib/fileref.h>`，所以在构建树里把 163 个头（160 `.h` + `tlist.tcc`/`tmap.tcc` + 生成的 `taglib_config.h`）平铺复制到一个目录，只加一条 `-I`，`taglib_metadata.cpp` 一行不改；③`taglib_config.h` 由 configure 步骤生成，必须在 `add_subdirectory()` **之后**复制；④`TAGLIB_STATIC` 是 PUBLIC，链接方自动获得；⑤PIC 不用管，NDK toolchain 默认给 `POSITION_INDEPENDENT_CODE=ON`（探针实测无重定位报错）。**删掉**：`core/src/backend/ffmpeg/ffmpeg_metadata.{h,cpp}`、`metadata.cpp` 的 `#elif FFMPEG` 分支与 `metadata_supported()` 的 `|| FFMPEG`。**保留** `library.cpp` 的 `NotSupported` 降级——那是 ARCHITECTURE §6「元数据为空，仍可播放」契约的实现，不是 Android 补丁。**验证**：Windows 构建全绿、12 个测试全过；Android `assembleDebug` 成功，`libmp3jni.so` 里 `MP3_HAVE_TAGLIB=1`、`_ZN6TagLib*` 符号 2210 个、JNI 符号 29 个，`libtag.a` 34,498,212 B。**代价**：`libmp3jni.so` arm64 从约 20 MB 涨到 37.4 MB（debug 未 strip），release 体积待重算——有意交换，两端一致比省十几 MB 重要。文档同步：`DEPENDENCIES.md` §3.1 TagLib 行改写 + 删「元数据的两个后端」小节 + §8 删两行风险 + §9 总表六行改为已引入；`ARCHITECTURE.md` §6 依赖表两行并一行。总览 58/41/29 → 59/41/28（新增 T-B37，共 129 条） |
+| 2026-12-05 | **评分改 ❤、Android 主界面按手写草图重写**（新增 T-H31）：**Windows** 评分字形 `★/☆` → `❤/♡`、分类与列头「星级」→「评分」。**选 `❤`(U+2764) 而非 `♥`(U+2665) 是实测**：11 px 下 `❤` 宽 11.0 px、`♡` 宽 7.3 px，五颗共 61 px 正好放进 62 px 最小列宽；`♥` 只有 6.5 px，五颗挤成一条线。两者都单色可染色、都来自 Microsoft YaHei UI，字体族数不变（217 → 217），不触发 `U+266F` 那次字体扫描灾难。顺带修了悬停命中没算单元格 `leftMargin` 导致第 5 颗热区偏移。**Android**：`ui/HomeScreen.kt`（约 560 行）取代旧 `PlaybackScreen.kt`（后者只留 `formatClock()`，改名 `ui/Format.kt`）——封面 `weight(1f)`、曲名、❤ 评分行、四个次按钮（各带下拉菜单：随机/顺序/单曲循环、添加到播放列表、可视化占位、睡眠定时 15/30/60）、走带、进度条、时间行（已播放 / `当前 / 总数` / 时长）。**❤ 未评分只显示一颗空心，向右拖拽按手指落点算分**（拖过第 5 颗仍算 5、拖到最左算 1 而非 0，再点同值清零）；单手势覆盖整行而非五个可点区域——五个 20 dp 目标在 4.7 寸屏上互相抢点击。**❤ 真的写库**：新增 `nativeLibrarySetRating` → `LibraryStore::set_track_rating`，实测拖出 4 颗后 `track_ratings` 里 `rating=4`，主界面与曲库页共用同一份数据。**导航重构**：`destination` 改为 `Destination?`，**`null` 就是主页**——主页是「你在的地方」不是「你去的地方」，列进底栏会让底栏一启动就有亮着的选中项、返回键含义也变成「回第一个 tab」；`BackHandler(enabled = destination != null) { destination = null }`，底栏五项（曲库/播放列表/均衡器/播放历史/设置）永远没有选中态；删「搜索」入口，搜索框进 `LibraryScreen` 标题行（与桌面一致）。五个新图标手写进 `Glyphs.kt`——实测解包 `material-icons-core-release-api.jar` 只有 49 个图标，没有 QueueMusic/Equalizer/History/SkipNext。**能力补齐**：①`CorePlayer` 加 `handleSetRepeatMode`/`handleSetShuffleModeEnabled` + `getState()` 两项 + `AVAILABLE_COMMANDS` 四项，并在 `tick()` 判到 `STATE_ENDED` 时按 repeat/shuffle 自动推进下一首（**此前队列形同虚设**：播完就停）；**shuffle 自己在 `handleSeek` 里改索引，不交给 Media3 的 `ShuffleOrder`**——实测 `SimpleBasePlayer$PlaylistTimeline.getNextWindowIndex` 全部委托 `Timeline` 默认实现，该时间线不感知 shuffle，next/previous 永远顺序。②`playQueue(tracks, startIndex)` + `playNext/playPrevious/cycleRepeatMode/toggleShuffle`，点曲目行 = 从这首开始并继续（此前只播单曲）。③`LibraryViewModel` 加搜索词 + 150 ms 防抖 + `setRatingById`。**一个必须记下的 bug**：`PlaybackViewModel` 的状态采集器原来整体 `_state.value = latest.copy(...)`，每次 20 Hz 位置 tick 都把刚按的 ❤ 冲回旧值；改为 `_state.update { current -> latest.copy(rating = if (latest.trackId == current.trackId) current.rating else latest.rating, ...) }`。**手势**挂封面不全屏：屏上还有进度条，横向拖必须能区分「拖进度」与「切歌」；下滑队列/上滑歌词阈值 64 dp，左滑下一首/右滑上一首阈值 96 dp（横向有竞争者所以更大）；队列页与歌词页未建，两个手势暂跳「曲库」。**睡眠定时归 ViewModel 不归 service**（它是「这次聆听」的承诺，显示倒计时的屏就是做承诺的屏；到点只 `pause()` 不 `stop()` 好让通知栏播放键仍可用），用协程 `delay(1000)` 递减而非墙钟 deadline——doze 后墙钟比较会在手机唤醒瞬间触发、把用户正在听的音乐暂停。**验证**：`gradle :app:assembleDebug` 成功、装机后主页/曲库页/队列播放/❤ 拖拽全部截图确认，logcat 无 FATAL；真机 1080×2400 坐标：底栏「曲库」≈(100,2280)、曲目第 3 行 ≈(300,540)、迷你条 ≈(300,2090)、❤ 行 y≈1460。文档同步：`AndroidUI.md` 重写（主页与五入口、主界面、手势三节 + 文件划分表）、`WindowsUI.md`（评分列 + ❤ 理由）、本文件 T-H20 措辞。总览 59/41/28 → 60/41/28（新增 T-H31，共 130 条） |

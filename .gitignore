@@ -85,10 +85,20 @@ play_stats_test_data/
 .dsh/
 
 # ---- Third-party reference screenshots ----
-# Collected while evaluating whether to adopt a component library.  They are
-# someone else's UI screenshots, quoted here for comparison only; the conclusion
-# they informed is recorded in docs/DEPENDENCIES.md 3.4.
+# Someone else's UI screenshots, kept locally as measurement references only.
+# 参考图/   was collected while evaluating whether to adopt a component library;
+#           the conclusion it informed is recorded in docs/DEPENDENCIES.md 3.4.
+# 参考图0/  the same, from the second round of that evaluation.
+# 参考图1/  the five phone screenshots that docs/AndroidUI-1.md measures pixel by
+#           pixel.  The document ships without them on purpose: it records what
+#           was measured, and a clone without the pictures can still follow the
+#           numbers.  None of these belong in a GPL repository.
 参考图/
+参考图*/
+# Gradle's user home when a build is run with GRADLE_USER_HOME pointed inside the
+# tree.  Caches, daemons and native platform locks -- all regenerable, none of it
+# source.
+.gradlehome/
 
 # ---- Local sample music ----
 # The metadata and decoder tests read real files from here when they exist and

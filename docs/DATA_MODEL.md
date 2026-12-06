@@ -284,6 +284,8 @@ CREATE INDEX idx_files_absent ON track_files(file_size, file_mtime)    WHERE pre
 
 #### 低精度文件系统上的增量判断
 
+> **别和 §2.8.1.1 里那张文件系统对照表混起来。** 这里说的是 **mtime 粒度**，那里说的是**目录名大小写是否折叠**。同一张 exFAT 卡会同时命中两边，但两者互不影响：exFAT 在大小写上跟 Windows 一致（没问题），问题全在时间戳精度上；ext4/F2FS 反过来。外置卷才会同时遇到这两件事，曲库的扫描根（NTFS、`/storage/emulated/0`）两边都不占。
+
 FAT32 的 mtime 粒度是 **2 秒**，exFAT 是 10 毫秒。音乐库放在移动硬盘上时，"2 秒内改了两次"就会漏检：第一次扫描记下 `mtime=10000`，用户改写文件而 mtime 仍在 `10000` 这一格里，第二次扫描以为没变。
 
 **解法不探测文件系统类型，一律按最坏情况（2 秒）处理。** 探测挂载点类型要写平台相关代码，而且网络共享、虚拟机共享目录的文件系统根本探测不出来——按最坏情况处理反而更简单也更可靠。
@@ -472,7 +474,7 @@ CREATE TABLE settings (
 `scope` 是必要的：**有些设置天生不该同步。**
 
 - `shared`：主题、语言、EQ 曲线、音量、播放模式、交叉淡化时长。
-- `device`：输出设备名、缓冲帧数、**输出模式三档（`audio.output_mode`）**、**动态取色开关（`ui.dynamic_color`）**、窗口位置尺寸、**音乐库目录的勾选状态（见 §2.8.1.1，实际存在独立表里，不是设置键）**。Android 上「扫描方式」（MediaStore / 目录遍历）作为设置项**预留但暂无第二个实现**——目录遍历已经是唯一实现，见 §2.8.1.1 的路径归一化说明。
+- `device`：输出设备名、缓冲帧数、**输出模式三档（`audio.output_mode`）**、**动态取色开关（`ui.dynamic_color`）**、窗口位置尺寸、**音乐库目录的勾选状态（见 §2.8.1.1，实际存在独立表里，不是设置键）**。Android 上「扫描方式」（`library.scan_method`，取值 `direct` / `saf`）作为设置项**预留但暂无第二个实现**——目录遍历是唯一实现，两种方式现在都会在枚举阶段落到同一份 `LibraryScanner::ingest()`（见 §2.8.2），差别只在"谁去调 `stat()`"。
 
 把 `device` 的设置也同步，结果是 PC 的 "WASAPI 独占" 被推到手机上，手机找不到那个设备，播放直接哑掉。同理，音乐库目录是绝对路径，跨设备同步毫无意义且会让对端反复扫描一个不存在的目录。
 
@@ -523,10 +525,54 @@ CREATE TABLE IF NOT EXISTS library_folders (
 
 **树的节点不入库。** 展开一个节点时现读磁盘上的子目录（跳过文件，只列目录），用户选中的目录才写进 `library_folders`。这样磁盘上新增一个子目录不需要任何同步动作，也不会出现"库里记着一棵已经不存在的树"。
 
-**路径归一化（两端的规则不同，不能共用一个字符串比较）：**
+**路径归一化（两端同一套规则：分隔符、尾部分隔符、ASCII 大小写）。**
 
-- Windows：分隔符统一为 `/`、去掉尾部分隔符、**大小写不敏感**比较（`D:/Music` 与 `d:/music` 是同一个目录，NTFS 默认如此）。
-- Android：**与 Windows 同一套规则**——`/storage/emulated/0/Music` 这类真实绝对路径，分隔符 `/`、去尾部、大小写敏感（ext4/F2FS 是大小写敏感的，不像 NTFS）。这是实测之后改的：应用进程在 `READ_MEDIA_AUDIO` 下可以直接 `opendir`/`stat` `/storage/emulated/0`，不需要 SAF 树、也不需要 `content://` document id（证据见 ARCHITECTURE §7）。SAF 仍用于"用户临时挑一个文件播放"，那条路径不进 `library_folders`。
+`normalize_folder_path()` 保留原始大小写，只统一分隔符（`\` → `/`）、折叠重复分隔符、去掉尾部分隔符（根 `/` 与 `D:` 除外）。比较则一律走 `folder_path_key()` = `normalize_folder_path()` 之后**把所有 ASCII 字母转小写**。两份实现（SQLite 分支与桩分支）都没有平台条件编译，两端行为相同。
+
+**这不是"有意近似"，是两头各自实测出来的同一个答案。**
+
+| 测试 | Windows（NTFS） | Android（vivo V2157A / Android 14） |
+| --- | --- | --- |
+| `stat` `/sdcard/CaseProbe` / `/sdcard/caseprobe` / `/sdcard/CASEPROBE` | 同一目录（NTFS 规范；本机未单独跑探针） | **同一 inode 1858188** |
+| `stat .../CaseProbe/x.mp3` / `.../caseprobe/X.MP3` | 同一文件 | **同一 inode 1858414**（`ls` 显示的真实名仍是 `x.mp3`） |
+| 已有 `FooTest` 时 `mkdir /sdcard/footest` | `EEXIST` | `EEXIST`（`mkdir: File exists`） |
+| `mkdir /sdcard/ProbeÄ` 后 `ls /sdcard/probeä` | 不存在 | **不存在**（非 ASCII **不**折叠） |
+| `/data/local/tmp/CaseA` vs `casea`（ext4） | — | 两个不同 inode（1858390 / 1858359），**大小写敏感** |
+
+`/proc/mounts` 里 `/storage/emulated` 是 `fuse` 类型（`/dev/fuse`），`grep -c casefold /proc/mounts` = 0 —— 折叠由 FUSE 层做，不是文件系统特性，而且**只折叠 ASCII**，正好是 `ascii_lower()` 的语义。所以「Android 大小写敏感」那句旧描述是错的：曲库的扫描根在 `/storage/emulated/0/...` 上，那里的比较规则就是 ASCII 大小写不敏感。**同一台机器上 `/data`（ext4）确实是大小写敏感的**，这也是旧描述当初看来成立的原因——只是曲库永远不扫 `/data`。
+
+**这条规则的适用边界（必须知道，否则会误判）：**
+
+- **只对曲库的扫描根成立**，也就是 `/storage/emulated/0/...` 与 Windows 的 NTFS 卷。这是两端用户实际会选的两个位置。
+- **外置卷不受保护。** OTG U 盘、SD 卡（`/storage/XXXX-XXXX`）的文件系统由卡自己决定，`folder_path_key()` 不知道也不问：
+
+  | 文件系统 | 目录名大小写是否折叠 | 与 `folder_path_key()` 一致？ |
+  | --- | --- | --- |
+  | NTFS（Windows 系统卷） | 折叠（且保留大小写） | ✅ 一致 |
+  | FUSE emulated（`/storage/emulated`） | 折叠（**仅 ASCII**） | ✅ 一致 |
+  | exFAT / FAT32（多数 U 盘、大容量 SD 卡） | 折叠（规范如此，不保留大小写信息） | ✅ 一致 |
+  | ext4 默认（`mkfs.ext4`，无 `casefold`） | **不折叠** | ❌ 不一致 |
+  | ext4 + `casefold` 特性 + 目录上 `chattr +F` | 折叠（仅 ASCII） | ✅ 一致 |
+  | F2FS（多数 Android `/data`） | 默认**不折叠**（除非开了 `casefold`） | ❌ 不一致 |
+  | APFS / HFS+（macOS，本项目目前不支持） | 默认折叠 | — |
+
+  **不一致的后果是"两个键并成一个键"，不是"一个键裂成两个"。** 在 ext4 卡上，`Drums` 与 `drums` 是两个真目录，但 `folder_path_key()` 给出同一个键 → `library_folders` 的主键冲突 → 勾选 `Drums` 会覆盖勾选 `drums`，取消一个等于取消两个。
+  **为什么接受这个近似：** 要修正它得给 `LibraryFolderRules`、`LibraryFolderStore::set_checked`、`LibraryScanner::is_checked` 三条路径都加一个"是否折叠"参数，而这个参数只能从挂载点推出来（要读 `/proc/mounts`，还要处理 `casefold` 特性探测），换来的是修正"同一张卡上存在仅大小写不同的兄弟目录"这个病态情况。**判断依据是先例**：Windows 自己也不区分这两者，用户在 Windows 上从未遇到这个问题；Android 的系统媒体库（MediaStore）在 ext4 卡上确实区分，但它的代价是整条扫描路径都不共享代码。
+  **实际影响范围有限**：曲库的典型目录结构（`Artist/Album/Track`）几乎不可能出现仅大小写不同的兄弟目录；真出现了，用户看到的是"勾了两个目录只扫了一个"，可以改名绕开。
+- **非 ASCII 不折叠**，两端一致（`Ä` 在 FUSE 上也不折叠）。这是 `ascii_lower()` 的既定限制，不是疏漏：完整的 Unicode 大小写折叠要走 utf8proc，而路径比较是热路径（`is_checked()` 每文件调用一次），且 NFKC + casefold 会让 `Ä`/`ä`、`ǅ`/`ǆ` 这类"看起来该相等"的字符对产生用户预期之外的合并。
+
+**exFAT 在这份文档里出现两次，是两件互不相关的事，别混起来：**
+
+| 出现在哪 | 关心什么 | 后果 | 处理方式 |
+| --- | --- | --- | --- |
+| §2.5「低精度文件系统上的增量判断」 | mtime 粒度（FAT32 2 秒、exFAT 10 毫秒） | 粒度粗 → 「2 秒内改了两次」漏检 | 不探测文件系统类型，一律按最坏情况 2 秒算（`fp_verified_at` 公式） |
+| 本节 | 目录名大小写是否折叠 | exFAT **折叠**，与 `folder_path_key()` 一致 → **无后果** | 不需要处理 |
+
+也就是说：**exFAT 在"大小写"上没有问题，问题全在"时间戳精度"上**，而那个问题已经在 §2.5 用最坏情况兜住了。真正在大小写上不一致的是 **ext4 默认与 F2FS 默认**（不折叠），它们的 mtime 粒度倒是纳秒级、§2.5 那套判据对它们没有额外代价。**两种限制都只在外置卷上才可能遇到**，曲库的扫描根（NTFS、`/storage/emulated/0`）两条都不占。
+
+**Android 侧记录的路径必须是 `/storage/emulated/0/...` 形式，不能是 `/sdcard/...`。** `/sdcard` 是符号链接链（`/sdcard` → `/storage/self/primary` → `/storage/emulated/0`），而 `normalize_folder_path()` **不解析符号链接**——它只做字符串层面的分隔符与大小写处理。同一个目录的两种写法会产生两个不同的键，于是"用户在 `/sdcard/Music` 上打了勾"和"扫描器枚举 `/storage/emulated/0/Music`"会各说各话。选 `/storage/emulated/0` 是因为它是 `Environment.getExternalStorageDirectory()` 与 `MediaStore` 给出的那一个，也是唯一稳定的那个。
+
+SAF 仍用于"用户临时挑一个文件播放"，那条路径是 `content://` URI（进 `library_folders` 的只有真实绝对路径）。
 
 **添加重复路径就合并。** 用户再次添加已在树里的目录时，定位到那个节点并展开，不改动它的勾选状态。有了树之后不存在"两条并列的路径互为父子"这种情况：`D:/Music` 和 `D:/Music/Rock` 在树里是同一条链上的两个节点。
 
@@ -554,6 +600,20 @@ CREATE TABLE IF NOT EXISTS library_folders (
 ```
 
 **步骤 1 和步骤 3 必须分开。** 步骤 1 只有 `stat`，3 秒就跑完，可以给用户一个准确的"发现 N 个文件"的进度；步骤 3 要读文件内容，慢得多。合并成一步的话，用户会盯着一个不知道要多久的进度条。
+
+**这个分界也是 API 的分界。** `LibraryScanner` 的对外接口因此是三段而不是一段：
+
+| 接口 | 做的事 | 谁调 |
+| --- | --- | --- |
+| `scan(cancel, progress, out)` | 步骤 1–4 全跑 | Windows 与 Android 的默认路径 |
+| `enumerate(cancel, progress, out_files, result)` | 只有步骤 1，`out_files` 是 `std::vector<ScannedFile>` | 想自己掌握枚举时 |
+| `ingest(files, cancel, progress, out)` | 步骤 2–4，吃一份 `ScannedFile` 列表 | 枚举已在别处完成时 |
+
+`ScannedFile` 只有五个字段：`path`、`folder`、`name`、`size`、`mtime_ms`——正是步骤 2 需要的全部，不多存一个字节。`scan()` 现在就是 `enumerate()` + `ingest()` 的串联，行为不变（`core/tests/library_scanner_test.cpp` 有 `test_scan_equals_enumerate_then_ingest` 钉住这一点：两条路径扫同一棵树必须得到同样的结果，且第二次 `scan()` 仍是零变化）。
+
+**为什么要拆。** 两端默认都走 `scan()`，因为 `fs_util.cpp` 的 `opendir`/`readdir`/`stat` 在 Android 上原样可用（ARCHITECTURE §7 的实测）。但 `library.scan_method = saf` 那条路（TODOLIST「未定」项）**只能在 Kotlin 里枚举**——SAF 树的唯一入口是 `ContentResolver.query()`，C++ 侧没有等价物。有了 `ingest()`，那条路以后是"Kotlin 打包一份 `ScannedFile` 列表 + 一次 JNI 调用"，不必把三态剪枝、改名识别、指纹登记任何一段重写一遍。没拆的话，将来加 SAF 就得在 Kotlin 里复制一遍步骤 2–4，那份代码不会有人去同步。
+
+**取消语义在拆分处有个必须保留的细节。** 枚举阶段被取消时 `scan()` 直接返回，**不会**把半份列表交给 `ingest()`：`ingest()` 的第一步是把所有 `present` 置 0，半份列表会让所有没走到的文件被记成"缺失"。所以"取消后库原样不动"这条（`test_scan_cancel_leaves_library_intact`）是靠 `scan()` 在中间拦一道，不是靠 `ingest()` 自己判断。
 
 **步骤 3c 的指纹计算是真正的瓶颈**，所以它必须只在"新文件"或"内容变了"时才发生。文件没变就连读都不读——这是增量扫描的定义。
 

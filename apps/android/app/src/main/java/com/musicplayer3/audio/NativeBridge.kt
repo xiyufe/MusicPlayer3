@@ -90,4 +90,92 @@ internal object NativeBridge {
 
     /** Lower-case extensions this build can decode, without the leading dot. */
     external fun nativeSupportedExtensions(): Array<String>
+
+    // --- Library ----------------------------------------------------------
+    //
+    // The library handle owns three SQLite connections to the same file: one for
+    // scanning, one for the folder list, one for browsing.  They are separate so
+    // that a scan holding the write lock for seconds does not block the list the
+    // user is looking at; WAL gives readers that.
+    //
+    // Every call on one handle must come from one thread at a time.  The scan
+    // itself runs on a thread the native side owns, so scanning does not block
+    // the caller -- nativeLibraryScan() returns immediately and the outcome is
+    // polled.
+
+    /** Opens (and creates) the library.  Throws IllegalStateException on failure. */
+    external fun nativeLibraryOpen(dbPath: String): Long
+
+    /** Closes the library, cancelling a scan in progress and waiting for it. */
+    external fun nativeLibraryClose(handle: Long)
+
+    /** Adds or unchecks a folder.  Empty string on success, the error otherwise. */
+    external fun nativeLibrarySetFolder(handle: Long, path: String, checked: Boolean): String
+
+    /** Flat array, stride 2: path, then "1"/"0" for checked. */
+    external fun nativeLibraryFolders(handle: Long): Array<String>
+
+    /**
+     * Subdirectories of [path], full paths, sorted.
+     *
+     * No handle: this is a filesystem question.  SAF would give back a
+     * content:// tree URI, which the scanner cannot stat, so the folder browser
+     * walks real paths and records the one the user picks.
+     */
+    external fun nativeListDirectories(path: String): Array<String>
+
+    /** Starts a scan on a native thread.  Empty string when it started. */
+    external fun nativeLibraryScan(handle: Long): String
+
+    /** Asks a running scan to stop at the next file boundary. */
+    external fun nativeLibraryCancelScan(handle: Long)
+
+    /**
+     * Progress snapshot, 8 longs:
+     * phase, running, filesSeen, filesDone, newFiles, renamedFiles,
+     * updatedFiles, missingFiles.
+     */
+    external fun nativeLibraryScanProgress(handle: Long): LongArray
+
+    /**
+     * Outcome of the last scan, 8 longs:
+     * filesSeen, newFiles, renamedFiles, updatedFiles, missingFiles,
+     * failedFiles, cancelled, finished.
+     */
+    external fun nativeLibraryScanResult(handle: Long): LongArray
+
+    /** Why the last scan did not run to completion; empty when it did. */
+    external fun nativeLibraryScanError(handle: Long): String
+
+    /**
+     * One page of tracks, flat array of stride 16:
+     * id, title, artist, album, durationMs, trackNo, discNo, year, genre,
+     * codec, bitrate, sampleRate, channels, rating, hasLocalFile, path.
+     *
+     * Sorted by title in pinyin order -- the same default the desktop uses.
+     * [search] narrows the page to tracks whose title, artist or album contains
+     * it; empty lists everything.  The match runs in SQL so it covers the whole
+     * library rather than the page the caller happens to hold.
+     */
+    external fun nativeLibraryTracks(
+        handle: Long,
+        search: String,
+        offset: Int,
+        limit: Int,
+    ): Array<String>
+
+    /**
+     * How many tracks match [search] -- the whole library when it is empty.
+     * Used for "200 / 1647", and while searching for "12 / 34".
+     */
+    external fun nativeLibraryTrackCount(handle: Long, search: String): Int
+
+    /**
+     * Sets one track's rating, 0..5, where 0 clears it.  Empty string on
+     * success.
+     *
+     * Ratings are stored by fingerprint rather than track id, so a file that is
+     * moved and rescanned keeps the hearts the user gave it.
+     */
+    external fun nativeLibrarySetRating(handle: Long, trackId: Long, rating: Int): String
 }

@@ -39,6 +39,9 @@ class PlaybackConnection(context: Context) {
 
     private var controller: MediaController? = null
 
+    /** The track id of the last state push, to tell "new item" from "same item". */
+    private var lastTrackId = 0L
+
     /**
      * Kept because `MediaController.releaseFuture` is the documented way to
      * release a controller built from a future -- it handles the "still
@@ -97,9 +100,52 @@ class PlaybackConnection(context: Context) {
         c.play()
     }
 
+    /**
+     * Replaces the queue with [items] and starts at [startIndex].
+     *
+     * `setMediaItems` rather than `setMediaItem` because the point is the rest of
+     * the list: the session keeps it, the notification's next button walks it, and
+     * a track that ends advances into it without the screen being alive.
+     */
+    fun playQueue(items: List<MediaItem>, startIndex: Int) {
+        val c = controller ?: return
+        if (items.isEmpty()) return
+        _state.update { it.copy(busy = true, error = null) }
+        c.setMediaItems(items, startIndex.coerceIn(0, items.size - 1), 0L)
+        c.prepare()
+        c.play()
+    }
+
+    fun seekToNext() {
+        val c = controller ?: return
+        if (c.hasNextMediaItem()) c.seekToNextMediaItem()
+    }
+
+    fun seekToPrevious() {
+        val c = controller ?: return
+        if (c.hasPreviousMediaItem()) c.seekToPreviousMediaItem()
+    }
+
+    fun setRepeatMode(mode: Int) {
+        val c = controller ?: return
+        c.repeatMode = mode
+        syncFromController()
+    }
+
+    fun setShuffle(enabled: Boolean) {
+        val c = controller ?: return
+        c.shuffleModeEnabled = enabled
+        syncFromController()
+    }
+
     fun togglePlayPause() {
         val c = controller ?: return
         if (c.isPlaying) c.pause() else c.play()
+    }
+
+    /** Pauses without the toggle: what a sleep timer that expires should do. */
+    fun pause() {
+        controller?.pause()
     }
 
     fun seekToFraction(fraction: Float) {
@@ -144,6 +190,13 @@ class PlaybackConnection(context: Context) {
     private fun syncFromController() {
         val c = controller ?: return
         val hasItem = c.mediaItemCount > 0
+        val extras = c.mediaMetadata.extras
+        val trackId = extras?.getLong(EXTRA_TRACK_ID) ?: 0L
+        // The item's rating is only authoritative when the item is new: after the
+        // user presses a heart, the rating in the item is the old one, and
+        // adopting it on every listener callback would undo the press.
+        val itemChanged = trackId != 0L && trackId != lastTrackId
+        if (itemChanged) lastTrackId = trackId
         _state.update {
             it.copy(
                 title = c.mediaMetadata.title?.toString() ?: it.title,
@@ -160,6 +213,12 @@ class PlaybackConnection(context: Context) {
                 // as a missing command; the command check catches a service that
                 // failed to come up at all.
                 noDecoder = it.noDecoder || !c.isCommandAvailable(Player.COMMAND_PREPARE),
+                queueIndex = if (hasItem) c.currentMediaItemIndex else 0,
+                queueSize = c.mediaItemCount,
+                trackId = trackId,
+                rating = if (itemChanged) extras?.getInt(EXTRA_RATING) ?: 0 else it.rating,
+                repeatMode = c.repeatMode,
+                shuffle = c.shuffleModeEnabled,
             )
         }
     }

@@ -5,31 +5,33 @@ package com.musicplayer3.ui
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.ui.graphics.vector.ImageVector
 
 /**
- * The four destinations, in the order the spec fixes them.
+ * The five places the bottom bar can take you.
  *
- * `docs/ARCHITECTURE.md` 9 puts 库 / 播放 / 搜索 / 设置 in a Material 3
- * NavigationBar on the phone and in a permanent left sidebar on the desktop.
- * The order matters and is not a design choice: the same four things must be in
- * the same places on both platforms, so that switching devices does not mean
- * relearning where anything is.
+ * The home screen is not on this list.  It is where the app opens and where the
+ * back button returns to, so it is a place you *are* rather than a place you go;
+ * listing it here would mean the bar has a selected item at launch and would
+ * turn "back" into "go to the first tab", which is not what back means.
  *
- * The icons come from `material-icons-core`, the set that ships with the Compose
- * BOM.  [Library] uses [Icons.Filled.List] rather than an album or shelf glyph:
- * the extended icon set has better ones and costs several MB, which is a bad
- * trade for four icons.
+ * The order matches the sketch in `docs/AndroidUI.md`: library, playlists,
+ * equaliser, history, settings.  It also matches the desktop's left rail, which
+ * is the point -- the two front ends are translations of one information
+ * architecture.
+ *
+ * The icons are drawn in `Glyphs.kt` rather than taken from
+ * `material-icons-core`: that set is the 49 glyphs the Compose BOM ships, and it
+ * has no equaliser, no history and no playlist-with-a-note.  Adding
+ * `material-icons-extended` for those three would cost several MB, which is the
+ * same trade this app already refused for the pause button.  The two that the
+ * core set does have (a plain list and a gear) are used as they are.
  */
-enum class Destination(
-    val label: String,
-    val icon: ImageVector,
-) {
-    Library("库", Icons.Filled.List),
-    Player("播放", Icons.Filled.PlayArrow),
-    Search("搜索", Icons.Filled.Search),
+enum class Destination(val label: String, val icon: ImageVector) {
+    Library("曲库", Icons.Filled.List),
+    Playlist("播放列表", PlaylistGlyph),
+    Equalizer("均衡器", EqualizerGlyph),
+    History("播放历史", HistoryGlyph),
     Settings("设置", Icons.Filled.Settings),
 }

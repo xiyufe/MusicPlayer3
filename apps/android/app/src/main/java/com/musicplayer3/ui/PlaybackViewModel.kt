@@ -5,17 +5,21 @@ package com.musicplayer3.ui
 
 import android.app.Application
 import android.net.Uri
+import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import com.musicplayer3.audio.LibraryTrack
 import com.musicplayer3.audio.NativePlayer
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -45,6 +49,36 @@ data class PlaybackUiState(
      * like "play again" rather than like "resume".
      */
     val ended: Boolean = false,
+    /**
+     * The queue position as "3 of 12".  Both come from the session rather than
+     * from the screen, so they stay right when the service advances to the next
+     * track while no screen is watching.
+     */
+    val queueIndex: Int = 0,
+    val queueSize: Int = 0,
+    /**
+     * Which track is playing, so the screen can rate it.
+     *
+     * Carried through the media item's extras rather than kept in a field here:
+     * the queue lives in the service and can advance on its own, and a screen
+     * field would go stale the first time a track ended with the phone in a
+     * pocket.
+     */
+    val trackId: Long = 0L,
+    /** 0..5, 0 meaning unrated. */
+    val rating: Int = 0,
+    val repeatMode: Int = Player.REPEAT_MODE_OFF,
+    val shuffle: Boolean = false,
+    /**
+     * Seconds left on the sleep timer, or 0 when it is off.
+     *
+     * Owned by this ViewModel rather than by the service: the timer is a promise
+     * to the user about this listening session, and the screen that made the
+     * promise is the one that shows the countdown.  It pauses playback when it
+     * expires; it does not stop the service, because "stop playing in 30 minutes"
+     * should leave the notification's play button working.
+     */
+    val sleepSeconds: Int = 0,
 ) {
     val progress: Float
         get() = if (durationSeconds > 0.0) {
@@ -77,6 +111,7 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
     private var ticker: Job? = null
+    private var sleepJob: Job? = null
 
     init {
         connection.connect()
@@ -85,10 +120,24 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
         // owner of the state is simpler, and the connection is that owner.
         viewModelScope.launch {
             connection.state.collect { latest ->
-                _state.value = latest.copy(
-                    noDecoder = latest.noDecoder ||
-                        NativePlayer.supportedExtensions.isEmpty(),
-                )
+                _state.update { current ->
+                    latest.copy(
+                        noDecoder = latest.noDecoder ||
+                            NativePlayer.supportedExtensions.isEmpty(),
+                        // Fields this ViewModel owns rather than the session are
+                        // not in `latest`, so copying it wholesale would reset
+                        // them on every position tick -- the heart the user just
+                        // pressed would blink back to its old value 20 times a
+                        // second.  Keep the local value while the track is the
+                        // same, and take the session's when the track changes.
+                        rating = if (latest.trackId == current.trackId) {
+                            current.rating
+                        } else {
+                            latest.rating
+                        },
+                        sleepSeconds = current.sleepSeconds,
+                    )
+                }
             }
         }
         startTicker()
@@ -102,21 +151,112 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
      * display name, because only the app has the resolver permission to translate
      * a document id into a human title.
      */
-    fun openUri(uri: Uri) {
-        val name = displayName(uri)
+    fun openUri(uri: Uri, title: String? = null, artist: String? = null) {
+        // A library row already knows the real title and artist; only a file
+        // picked through SAF needs the display name looked up.  Passing them in
+        // rather than re-reading tags here keeps one reader for tags (the
+        // scanner) and means the row and the player never disagree about what
+        // is playing.
+        val name = title?.takeIf { it.isNotBlank() } ?: displayName(uri)
+        val metadata = MediaMetadata.Builder()
+            .setTitle(name)
+            .setIsPlayable(true)
+        if (!artist.isNullOrBlank()) metadata.setArtist(artist)
         val item = MediaItem.Builder()
             .setUri(uri)
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(name)
-                    .setIsPlayable(true)
-                    .build(),
-            )
+            .setMediaMetadata(metadata.build())
             .build()
         connection.play(item)
     }
 
+    /**
+     * Plays the whole [tracks] list starting at [startIndex].
+     *
+     * This is the difference between "play this song" and "play this album": the
+     * library screen shows a list, so tapping a row has to mean "start here and
+     * keep going".  Sending one item at a time would make the queue one track
+     * long, and the next/previous buttons would have nothing to do.
+     */
+    fun playQueue(tracks: List<LibraryTrack>, startIndex: Int) {
+        if (tracks.isEmpty()) return
+        val index = startIndex.coerceIn(0, tracks.size - 1)
+        val items = tracks.map { track -> mediaItemFor(track) }
+        connection.playQueue(items, index)
+    }
+
+    fun playNext() = connection.seekToNext()
+
+    fun playPrevious() = connection.seekToPrevious()
+
+    fun cycleRepeatMode() {
+        val next = when (state.value.repeatMode) {
+            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+            else -> Player.REPEAT_MODE_OFF
+        }
+        connection.setRepeatMode(next)
+    }
+
+    fun toggleShuffle() = connection.setShuffle(!state.value.shuffle)
+
+    /**
+     * Updates the heart count of the track now playing.
+     *
+     * The session's state carries the rating it started with, so this mirrors the
+     * new value locally -- the write itself belongs to the library, which owns
+     * the table (see `LibraryViewModel.setRatingById`).
+     */
+    fun setRating(rating: Int) {
+        _state.value = _state.value.copy(rating = rating.coerceIn(0, 5))
+    }
+
+    private fun mediaItemFor(track: LibraryTrack): MediaItem {
+        val metadata = MediaMetadata.Builder()
+            .setTitle(track.title.ifBlank { track.path.substringAfterLast('/') })
+            .setIsPlayable(true)
+            .setExtras(Bundle().apply {
+                putLong(EXTRA_TRACK_ID, track.id)
+                putInt(EXTRA_RATING, track.rating)
+            })
+        if (track.artist.isNotBlank()) metadata.setArtist(track.artist)
+        if (track.album.isNotBlank()) metadata.setAlbumTitle(track.album)
+        return MediaItem.Builder()
+            .setMediaId(track.id.toString())
+            .setUri(Uri.fromFile(java.io.File(track.path)))
+            .setMediaMetadata(metadata.build())
+            .build()
+    }
+
     fun togglePlayPause() = connection.togglePlayPause()
+
+    /**
+     * Starts or clears the sleep timer.
+     *
+     * [minutes] of 0 cancels.  Implemented as a coroutine that sleeps rather than
+     * as a wall-clock deadline: the phone may doze, and a coroutine that resumes
+     * late is late by seconds, whereas a deadline compared against
+     * `System.currentTimeMillis()` after a doze fires the moment the phone wakes
+     * up -- which is worse, because it pauses music the user is listening to.
+     */
+    fun setSleepTimer(minutes: Int) {
+        sleepJob?.cancel()
+        if (minutes <= 0) {
+            _state.update { it.copy(sleepSeconds = 0) }
+            return
+        }
+        _state.update { it.copy(sleepSeconds = minutes * 60) }
+        sleepJob = viewModelScope.launch {
+            var remaining = minutes * 60
+            while (remaining > 0 && isActive) {
+                delay(1000L)
+                remaining -= 1
+                _state.update { it.copy(sleepSeconds = remaining) }
+            }
+            if (remaining <= 0) {
+                connection.pause()
+            }
+        }
+    }
 
     fun seekToFraction(fraction: Float) = connection.seekToFraction(fraction)
 
@@ -154,3 +294,13 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
         const val TICK_INTERVAL_MS = 50L
     }
 }
+
+/**
+ * Keys for the media item extras that carry library data through the session.
+ *
+ * Extras rather than a side channel because the queue lives in the service: the
+ * screen may be gone, rotated, or recreated, and the only thing that survives all
+ * three is the `MediaItem` itself.
+ */
+internal const val EXTRA_TRACK_ID = "com.musicplayer3.TRACK_ID"
+internal const val EXTRA_RATING = "com.musicplayer3.RATING"

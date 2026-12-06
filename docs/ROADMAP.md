@@ -89,7 +89,7 @@
 - [x] 后台播放：`MediaSessionService` + 前台服务（2026-12-04；`PlaybackService` + `CorePlayer`，前台服务类型 `mediaPlayback`，切后台/熄屏/锁屏均连续播放）
 - [x] **Media3 `SimpleBasePlayer` 接入**：把播放/暂停/seek/位置转发给 C++ 引擎，通知栏、锁屏、蓝牙耳机按键、耳机拔出暂停由 Media3 接管（见 [DEPENDENCIES.md](DEPENDENCIES.md) §3.2）（2026-12-04；真机验证通知栏显示标题/进度、通知按钮与 `KEYCODE_MEDIA_PLAY/PAUSE` 双向可控、重开 App 后进度与状态从服务恢复）
 - [x] 手机版 UI：底部导航、大按钮、单手可达（2026-12-04；`AppShell` 四入口 `NavigationBar`（库/播放/搜索/设置）+ 迷你播放器，`PlayerScreen` 按纵横比切横竖两种布局，三个非播放页暂为占位）
-- [ ] 移动端曲库扫描：SAF 树枚举而不是直接 `stat()`
+- [ ] 移动端曲库扫描：应用内直接 `stat()` 枚举 `/storage/emulated/0/Music`（不是 SAF 树枚举——实测 `READ_MEDIA_AUDIO` 下 `opendir`/`stat` 完全可用，见 [ARCHITECTURE.md](ARCHITECTURE.md) §7、T-B36；`SAF` 树枚举退为[「未定」项](TODOLIST.md)，仅在目录遍历覆盖不到时才做）
 - [x] Android 侧 FFmpeg 交叉编译（NDK）（2026-12-04；音频专用 arm64 构建 2.0 MB，见 [DEPENDENCIES.md](DEPENDENCIES.md) §6.2）
 
 > 为什么这一版最重：Android 的坑（SAF、前台服务、MediaSession、JNI、交叉编译）全部集中在**平台集成层**，跟播放引擎的复杂度不在一个维度上，但**发现得越晚，返工越贵**。如果等 UI 和曲库都按桌面形态做完再上手机，"手机是主线"这句话就变成了事后重构。

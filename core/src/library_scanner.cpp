@@ -26,13 +26,9 @@ namespace {
 
 /// One file found on disk during enumeration.  Only what the reconcile pass
 /// needs: a path and the (size, mtime) pair that identifies it across renames.
-struct FoundFile {
-    std::string path;
-    std::string folder;
-    std::string name;
-    std::int64_t size = 0;
-    std::int64_t mtime_ms = 0;
-};
+/// The public ScannedFile is the same shape; this alias keeps the pass code
+/// readable.
+using FoundFile = ScannedFile;
 
 Status exec_sql(sqlite3* db, const char* sql)
 {
@@ -134,10 +130,11 @@ bool LibraryScanner::is_open() const noexcept { return impl_->db != nullptr; }
 
 std::string LibraryScanner::db_path() const { return impl_->path; }
 
-Status LibraryScanner::scan(const std::atomic<bool>* cancel, const ScanProgressFn& progress,
-                            ScanResult& out)
+Status LibraryScanner::enumerate(const std::atomic<bool>* cancel, const ScanProgressFn& progress,
+                                 std::vector<ScannedFile>& out_files, ScanResult& result)
 {
-    out = ScanResult{};
+    out_files.clear();
+    result = ScanResult{};
     if (impl_->db == nullptr) {
         return make_error(ErrorCode::InvalidState, "library is not open");
     }
@@ -213,13 +210,13 @@ Status LibraryScanner::scan(const std::atomic<bool>* cancel, const ScanProgressF
     snapshot.phase = ScanPhase::Enumerating;
     throttle.force(snapshot);
 
-    std::vector<FoundFile> found;
     std::vector<std::string> pending_dirs(roots.begin(), roots.end());
     std::vector<detail::DirEntry> entries;
 
     while (!pending_dirs.empty()) {
         if (cancelled()) {
-            out.cancelled = true;
+            result.cancelled = true;
+            out_files.clear();
             return Status::success();
         }
 
@@ -230,7 +227,7 @@ Status LibraryScanner::scan(const std::atomic<bool>* cancel, const ScanProgressF
             // An unreadable directory is skipped rather than treated as
             // "everything under here is gone": a permissions problem must not
             // delete half the library.
-            ++out.failed_files;
+            ++result.failed_files;
             continue;
         }
 
@@ -256,7 +253,7 @@ Status LibraryScanner::scan(const std::atomic<bool>* cancel, const ScanProgressF
 
             const detail::FileStat info = detail::file_stat(child);
             if (!info.valid) {
-                ++out.failed_files;
+                ++result.failed_files;
                 continue;
             }
 
@@ -266,7 +263,7 @@ Status LibraryScanner::scan(const std::atomic<bool>* cancel, const ScanProgressF
             file.name = entry.name;
             file.size = info.size;
             file.mtime_ms = info.mtime_ms;
-            found.push_back(std::move(file));
+            out_files.push_back(std::move(file));
 
             ++snapshot.files_seen;
             snapshot.current_path = child;
@@ -274,6 +271,27 @@ Status LibraryScanner::scan(const std::atomic<bool>* cancel, const ScanProgressF
         }
     }
 
+    result.files_seen = out_files.size();
+    snapshot.files_seen = out_files.size();
+    return Status::success();
+}
+
+Status LibraryScanner::ingest(const std::vector<ScannedFile>& files, const std::atomic<bool>* cancel,
+                              const ScanProgressFn& progress, ScanResult& out)
+{
+    out = ScanResult{};
+    if (impl_->db == nullptr) {
+        return make_error(ErrorCode::InvalidState, "library is not open");
+    }
+
+    ProgressThrottle throttle(progress);
+    ScanProgress snapshot;
+
+    auto cancelled = [cancel]() {
+        return cancel != nullptr && cancel->load(std::memory_order_relaxed);
+    };
+
+    const std::vector<FoundFile>& found = files;
     out.files_seen = found.size();
     snapshot.files_seen = found.size();
 
@@ -478,6 +496,38 @@ Status LibraryScanner::scan(const std::atomic<bool>* cancel, const ScanProgressF
     return Status::success();
 }
 
+Status LibraryScanner::scan(const std::atomic<bool>* cancel, const ScanProgressFn& progress,
+                            ScanResult& out)
+{
+    out = ScanResult{};
+
+    std::vector<ScannedFile> files;
+    ScanResult enumerated;
+    const Status walked = enumerate(cancel, progress, files, enumerated);
+    if (!walked) return walked;
+
+    // A cancelled enumeration leaves the library exactly as it was.  Ingesting
+    // the partial list would reconcile it against a full absent-marking pass
+    // and report every file it never reached as missing, which is the opposite
+    // of "stopping on request is not an error".
+    if (enumerated.cancelled) {
+        out = enumerated;
+        out.cancelled = true;
+        return Status::success();
+    }
+
+    ScanResult ingested;
+    const Status merged = ingest(files, cancel, progress, ingested);
+    if (!merged) return merged;
+
+    out = ingested;
+    // Unreadable directories and unstat-able files were counted by the walk and
+    // are not revisited by ingest(), which only sees what the walk handed over.
+    out.failed_files += enumerated.failed_files;
+    out.files_seen = enumerated.files_seen;
+    return Status::success();
+}
+
 }  // namespace mp3
 
 #else  // !MP3_HAVE_SQLITE3
@@ -504,6 +554,21 @@ bool LibraryScanner::is_open() const noexcept { return false; }
 std::string LibraryScanner::db_path() const { return {}; }
 
 Status LibraryScanner::scan(const std::atomic<bool>*, const ScanProgressFn&, ScanResult& out)
+{
+    out = ScanResult{};
+    return make_error(ErrorCode::NotSupported, "built without SQLite");
+}
+
+Status LibraryScanner::enumerate(const std::atomic<bool>*, const ScanProgressFn&,
+                                 std::vector<ScannedFile>& out_files, ScanResult& result)
+{
+    out_files.clear();
+    result = ScanResult{};
+    return make_error(ErrorCode::NotSupported, "built without SQLite");
+}
+
+Status LibraryScanner::ingest(const std::vector<ScannedFile>&, const std::atomic<bool>*,
+                              const ScanProgressFn&, ScanResult& out)
 {
     out = ScanResult{};
     return make_error(ErrorCode::NotSupported, "built without SQLite");

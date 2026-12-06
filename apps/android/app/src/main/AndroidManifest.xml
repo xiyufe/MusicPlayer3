@@ -18,9 +18,11 @@
       activity, not here; declining it does not stop playback, it stops the
       notification — which is why the code treats the permission as optional.
 
-    Still no storage permission: reading audio goes through the Storage Access
-    Framework, which hands out per-document grants and needs none
-    (docs/ARCHITECTURE.md 4).
+    Storage access has two halves and they need different things.  Playing one
+    file goes through the Storage Access Framework: the picker hands out a
+    per-document grant, which needs no manifest permission at all.  Walking a
+    music folder needs the read-audio permission below: there is no SAF way to
+    enumerate a tree without the user re-picking it (docs/ARCHITECTURE.md 7).
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -29,16 +31,18 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!--
-        Library scanning reads the audio files the system already indexed.  The
-        permission is only for reading: MediaStore is the list, this is the key.
+        Library scanning walks the music folders directly: opendir/readdir/stat
+        under READ_MEDIA_AUDIO work on /storage/emulated/0 (measured, see
+        docs/ARCHITECTURE.md 7).  MediaStore is not used for enumeration or for
+        change detection: it only updates a row when something broadcasts, so
+        a file rewritten by another app would be missed silently (T-B36).
 
         READ_MEDIA_AUDIO from Android 13; before that the same access came with
         READ_EXTERNAL_STORAGE, hence the maxSdkVersion cap: asking for the old
         name on a new system is a permission that no longer exists.
 
-        Scanning is the only thing that needs this.  Playback still goes through
-        the Storage Access Framework and its per-document grants, so a user who
-        never grants this can still play anything they pick.
+        Read-only is all a scan needs: the write probe under this grant returns
+        EPERM, and nothing here writes to the music folder.
     -->
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission

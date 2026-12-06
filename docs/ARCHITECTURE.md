@@ -110,12 +110,14 @@ struct Status {
 | --- | --- | --- |
 | FFmpeg (libavformat/codec/util/swresample) | 解码与重采样 | 解码器报告 `NotSupported` |
 | miniaudio（单头文件，vendor 进仓库） | 设备封装 | — |
-| TagLib | 元数据与封面 | 元数据为空，仍可播放 |
+| TagLib | 元数据与封面（两端同一个后端） | 元数据为空，仍可播放；封面回落音符字形 |
 | SQLite | 媒体库 | 库功能不可用，仍可播放文件 |
 | utf8proc（vendor 进仓库，C） | NFC/NFKC/casefold 归一化 | 派生键退化为原样字符串，不影响播放 |
 | Qt 6 Quick | Windows 端 UI | App 层不构建 |
 
 可选项的完整清单（含许可证与"为什么是它"）在 [DEPENDENCIES.md](DEPENDENCIES.md)。
+
+元数据只有一个后端：**TagLib**，Windows 与 Android 同一版本（2.3.2）。Windows 从 pkg-config 取（MSYS2），Android 从 `third_party/taglib/` 源码 vendor 并交叉编译成静态库——NDK 没有 pkg-config，而仓库里也不该有两套标签解析规则：同一首曲子必须给出同一个标题与音轨号，否则「同一曲库两端排序不同」这种 bug 极难查，因为两端各自都「对」。TagLib 也是唯一能写标签的后端（T-B07）与唯一能读封面的后端（T-C09）。代价是 APK 体积（`libmp3jni.so` arm64 从约 20 MB 到 37 MB，未 strip），见 `docs/DEPENDENCIES.md` §3.1。
 
 约束：**Core 层在缺少任何一个可选依赖时都必须能编译通过。** 这让仓库在任何一台装了编译器的机器上都能 `cmake -B build` 成功，也让 CI 不必先装 1.5 GB 的依赖。
 
@@ -180,6 +182,11 @@ files=1 dirs=7 stat_failures=0
 对照之下 `stat()` 完全可靠：同一文件改写内容后 `mtime` 从 1796390458 → 1796390483，追加后 `size` 65536 → 73728，全部正确。
 
 **所以最终定案：两端都用 `stat()` 做增量判据，MediaStore 只用来做权限与"哪些目录算音乐"这类枚举辅助（如果将来需要），不做变化检测。** 这条结论必须由 C 层验证才算数——Kotlin 的 `File` 能读不代表 `core/src/fs_util.cpp` 的 `opendir`/`stat` 能读，上面那段 `stat_failures=0` 的输出来自直接调 POSIX 的 native 探针。
+
+**④ 枚举怎么进来是可替换的一层，不是重写一遍扫描。** `LibraryScanner` 拆成 `enumerate()`（只有步骤 1，产出 `std::vector<ScannedFile>`）与 `ingest()`（步骤 2–4，吃一份 `ScannedFile` 列表），`scan()` 是两者的串联；细节见 DATA_MODEL §2.8.2。两端默认都走 `scan()`，所以现在没有任何调用方受影响。这样拆的理由是 SAF：`library.scan_method = saf` 那条路（TODOLIST「未定」项）**只能在 Kotlin 里枚举**，SAF 树的唯一入口是 `ContentResolver.query()`，C++ 侧没有等价物。拆分之后那条路是"Kotlin 打包列表 + 一次 JNI 调用"，三态剪枝、改名识别、指纹登记都不用复制。
+
+**⑤ 路径比较规则是 ASCII 大小写不敏感，两端一致，但只对曲库的扫描根成立。** `folder_path_key()` 无条件 ASCII 小写（`core/src/library_folders.cpp:78`，两份实现都没有平台条件编译）。这在 Android 上**不是近似而是事实**：`/storage/emulated` 是 `/dev/fuse`（`grep -c casefold /proc/mounts` = 0，折叠是 FUSE 层做的、不是文件系统特性），实测 `stat` 对 `/sdcard/CaseProbe`、`/sdcard/caseprobe`、`/sdcard/CASEPROBE` 返回同一个 inode 1858188，`mkdir` 仅大小写不同的兄弟目录报 `EEXIST`，而 `ProbeÄ` / `probeä` 是**两个不同的目录**（非 ASCII 不折叠）——正好是 `ascii_lower()` 的语义。同一台机器上 `/data`（ext4）确实大小写敏感，但曲库永远不扫 `/data`。
+**边界（外置卷）：** 只有三种文件系统与 `folder_path_key()` 一致 —— NTFS、FUSE emulated、**exFAT/FAT32**（规范就是大小写不敏感）。**不一致的是 ext4 默认（无 `casefold`）与 F2FS 默认**：那张卡上若真有两个仅大小写不同的兄弟目录，折叠会把它们并成一个键，表现为"勾了两个目录只扫了一个"。这个近似是故意接受的——为它加平台/卷参数要沿 `LibraryFolderRules`、`LibraryFolderStore::set_checked`、`LibraryScanner` 三条路径传下去，还要从 `/proc/mounts` 推挂载点与 `casefold` 特性，只为修正一个病态情况；而典型曲库结构（`Artist/Album/Track`）几乎不会出现仅大小写不同的兄弟目录。完整的文件系统对照表、实测表、符号链接注意事项在 DATA_MODEL §2.8.1.1。
 
 > 一个容易误判的现象：`adb shell run-as com.musicplayer3` 去读 `/sdcard` 会报 `Permission denied`，看起来像"应用读不到"。这是假象——`run-as` 的 SELinux 上下文是 `u:r:runas_app:s0`，而应用进程是 `u:r:untrusted_app:s0`，前者没有 media 读取权限。验证应用内的文件访问必须用应用内探针（写文件再用 `run-as ... cat` 读结果），不能用 `run-as` 直接跑二进制。
 

@@ -440,7 +440,7 @@ Rectangle {
                 anchors.centerIn: parent
                 width: parent.width - 24
                 visible: nav.category === 7
-                text: "按星级从高到低"
+                text: "按评分从高到低"
                 horizontalAlignment: Text.AlignHCenter
                 color: Theme.colorTextTertiary
                 font.pixelSize: Theme.fontSmall
@@ -528,13 +528,13 @@ Rectangle {
         {name: "艺术家专辑", glyph: "\u25A4"},
         {name: "流派", glyph: "\u25C7"},
         {name: "年代", glyph: "\u25F4"},
-        {name: "星级", glyph: "\u2605"}
+        {name: "评分", glyph: "\u2764"}
     ]
 
     readonly property var pages: [
         {name: "播放列表", glyph: "\u2261", page: 1},
         {name: "播放队列", glyph: "\u2263", page: 2},
-        {name: "最近播放", glyph: "\u25F7", page: 3},
+        {name: "播放历史", glyph: "\u25F7", page: 3},
         {name: "统计", glyph: "\u25A6", page: 4}
     ]
 

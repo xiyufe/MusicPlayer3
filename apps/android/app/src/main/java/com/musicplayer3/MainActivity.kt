@@ -50,10 +50,26 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { /* Either answer is workable; playback does not depend on the result. */ }
 
+    /**
+     * Asks for the audio read permission once, on first launch.
+     *
+     * The scanner enumerates with `opendir`/`stat`, so this grant is the whole
+     * difference between "the library works" and "every folder looks empty".  It
+     * is asked for here rather than when the user taps scan for the same reason as
+     * the notification permission: a dialog mid-task is a dialog that gets denied.
+     *
+     * On Android 12 and below the same access comes through READ_EXTERNAL_STORAGE,
+     * which is declared with `maxSdkVersion="32"` in the manifest.
+     */
+    private val requestAudioRead = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* Denying it leaves the library empty; nothing crashes. */ }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         requestNotificationPermissionIfNeeded()
+        requestAudioReadPermissionIfNeeded()
         setContent {
             MusicPlayerTheme {
                 Surface(
@@ -73,6 +89,17 @@ class MainActivity : ComponentActivity() {
             Manifest.permission.POST_NOTIFICATIONS,
         ) == PackageManager.PERMISSION_GRANTED
         if (!granted) requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun requestAudioReadPermissionIfNeeded() {
+        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        val granted = ContextCompat.checkSelfPermission(this, permission) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) requestAudioRead.launch(permission)
     }
 }
 

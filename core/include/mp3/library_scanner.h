@@ -88,6 +88,22 @@ struct ScanResult {
     bool cancelled = false;
 };
 
+/// One file found on disk.  Only what the reconcile pass needs: a path and the
+/// (size, mtime) pair that identifies it across renames.
+///
+/// This is the interchange format between the two halves of a scan.  A platform
+/// that cannot enumerate from C++ (a SAF tree on Android, where the only way in
+/// is `ContentResolver.query()` from Kotlin) enumerates in its own language and
+/// hands the result to ingest(); the default path on both platforms is
+/// enumerate() + ingest() driven by scan().
+struct ScannedFile {
+    std::string path;
+    std::string folder;
+    std::string name;
+    std::int64_t size = 0;
+    std::int64_t mtime_ms = 0;
+};
+
 /// Called often enough for a smooth bar, throttled inside the scanner so a
 /// 100k-file scan does not queue 100k cross-thread invocations.
 using ScanProgressFn = std::function<void(const ScanProgress&)>;
@@ -118,6 +134,26 @@ public:
     /// "add a folder first" instead of showing a 0-file result.
     Status scan(const std::atomic<bool>* cancel, const ScanProgressFn& progress,
                 ScanResult& out);
+
+    /// Enumerate the checked folders into a flat list.  No database writes.
+    ///
+    /// This is pass 1 of scan(), exposed for callers that already have their
+    /// own list.  Empty `out` with an InvalidState status means nothing is
+    /// checked; an unreadable directory is skipped and counted in
+    /// `failed_files` (not in the status) for the same reason as in scan().
+    Status enumerate(const std::atomic<bool>* cancel, const ScanProgressFn& progress,
+                     std::vector<ScannedFile>& out, ScanResult& result);
+
+    /// Reconcile and register an already-enumerated list -- passes 2 to 4 of
+    /// scan().  `files` must be in the order the caller enumerated it; the
+    /// reconcile pass does not depend on order, but rename detection picks the
+    /// first absent row with a matching (size, mtime), so a stable order keeps
+    /// repeated scans on the same move.
+    ///
+    /// Returns InvalidState when the library is not open.  A cancel is not an
+    /// error and sets `out.cancelled`, exactly as in scan().
+    Status ingest(const std::vector<ScannedFile>& files, const std::atomic<bool>* cancel,
+                  const ScanProgressFn& progress, ScanResult& out);
 
 private:
     struct Impl;

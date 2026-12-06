@@ -571,7 +571,16 @@ Status LibraryStore::register_file(const std::string& path, RegisterResult& out)
 
     TrackMetadata meta;
     const Status tags = read_metadata(path, meta);
-    if (!tags) return tags;
+    if (!tags) {
+        // "No metadata backend compiled in" is not a reason to refuse the file:
+        // docs/ARCHITECTURE.md 6 promises the library still works without
+        // TagLib, and a file whose tags cannot be read is exactly the untagged
+        // case the rest of this function already handles (title falls back to
+        // the file name).  Every other failure -- cannot open, unreadable,
+        // truncated -- is real and must not be papered over.
+        if (tags.code() != ErrorCode::NotSupported) return tags;
+        meta = TrackMetadata{};
+    }
 
     std::string folder;
     std::string file_name;

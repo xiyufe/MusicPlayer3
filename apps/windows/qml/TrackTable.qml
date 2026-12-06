@@ -46,7 +46,7 @@ Rectangle {
         {key: "artist", ratio: 0.20, label: "艺术家", sort: 1,  min: 90,  essential: true},
         {key: "album",  ratio: 0.20, label: "专辑",   sort: 2,  min: 90,  essential: true},
         {key: "year",   ratio: 0.06, label: "年份",   sort: 3,  min: 46,  drop: 2},
-        {key: "rating", ratio: 0.07, label: "星级",   sort: 6,  min: 62,  drop: 1},
+        {key: "rating", ratio: 0.07, label: "评分",   sort: 6,  min: 62,  drop: 1},
         {key: "codec",  ratio: 0.06, label: "格式",   sort: -1, min: 46,  drop: 3},
         {key: "dur",    ratio: 0.05, label: "时长",   sort: 5,  min: 46,  essential: true}
     ]
@@ -101,7 +101,7 @@ Rectangle {
                 used += e.min
             }
         }
-        // Cheapest to lose first: 格式, then 年份, then 星级.
+        // Cheapest to lose first: 格式, then 年份, then 评分.
         for (var drop = 1; drop <= 3; ++drop)
             for (i = 0; i < columns.length; ++i) {
                 var d = columns[i]
@@ -147,7 +147,7 @@ Rectangle {
 
     // Left edge of column `index`, for hit areas that span one column.  The
     // checkbox gutter is part of the offset: leaving it out is how the rating
-    // hit area ended up one column to the right of the stars.
+    // hit area ended up one column to the right of the hearts.
     function columnX(index) {
         var x = 12 + checkWidth
         for (var i = 0; i < index; ++i)
@@ -685,10 +685,17 @@ Rectangle {
                         }
                     }
 
-                    // Rating: five single-glyph stars rather than a slider or a
+                    // Rating: five single-glyph hearts rather than a slider or a
                     // 1-5 spinner, because rating a list is a bulk activity and
-                    // a click on the fifth star should mean "five", not "open a
+                    // a click on the fifth heart should mean "five", not "open a
                     // control and then pick five".
+                    //
+                    // U+2764 HEAVY BLACK HEART, not U+2665 BLACK HEART SUIT: at
+                    // 11 px the suit glyph is 6.5 px wide and reads as a smudge,
+                    // while the heavy heart is 11 px and still recognisable.
+                    // Measured with QFontMetricsF against Microsoft YaHei UI --
+                    // the family the window actually uses -- and both glyphs
+                    // render monochrome, so `color` tints them.
                     //
                     // Drawn here, clicked further down: the row-wide MouseArea is
                     // a later sibling, so anything declared inside this Row is
@@ -712,13 +719,13 @@ Rectangle {
                                     width: (table.columnWidth(4) - Theme.spacingSm - Theme.spacingXs) / 5
                                     height: parent.height
 
-                                    // Filled star for a point awarded, hollow for
-                                    // a point not: five filled grey stars would
+                                    // Filled heart for a point awarded, hollow for
+                                    // a point not: five filled grey hearts would
                                     // read as "rated five" at a glance, which is
                                     // the opposite of what an unrated row means.
                                     Text {
                                         anchors.centerIn: parent
-                                        text: index < trackRow.rowRating ? "\u2605" : "\u2606"
+                                        text: index < trackRow.rowRating ? "\u2764" : "\u2661"
                                         font.pixelSize: Theme.fontSmall
                                         color: index < trackRow.rowRating
                                                ? Theme.accent
@@ -807,7 +814,7 @@ Rectangle {
                     id: ratingMouse
                     // Positioned through the same `columnX`/`columnWidth` pair
                     // that draws the cells, so the hit area cannot drift away
-                    // from the stars it is meant to catch.
+                    // from the hearts it is meant to catch.
                     readonly property real columnW: table.columnWidth(4)
                     x: table.columnX(4)
                     width: columnW
@@ -816,8 +823,20 @@ Rectangle {
                     acceptedButtons: Qt.LeftButton | Qt.RightButton
                     cursorShape: Qt.PointingHandCursor
 
-                    readonly property int hoveredStar:
-                        Math.max(0, Math.min(4, Math.floor(mouseX / (columnW / 5))))
+                    // The Row inside the cell carries leftMargin spacingSm and
+                    // rightMargin spacingXs, so the hearts do not start at x=0
+                    // and are not columnW/5 apart.  Doing the same arithmetic
+                    // here keeps the hover highlight under the pointer instead
+                    // of drifting a pixel further off with each heart.
+                    readonly property int hoveredStar: {
+                        const cell = (columnW - Theme.spacingSm - Theme.spacingXs) / 5
+                        if (cell <= 0)
+                            return 0
+                        const local = mouseX - Theme.spacingSm
+                        if (local < 0)
+                            return 0
+                        return Math.max(0, Math.min(4, Math.floor(local / cell)))
+                    }
 
                     onClicked: function (mouse) {
                         if (mouse.button === Qt.RightButton) {
@@ -827,8 +846,9 @@ Rectangle {
                             rowMenu.popup()
                             return
                         }
-                        // Clicking the star that is already the rating clears it,
-                        // otherwise a mis-click costs a trip to another control.
+                        // Clicking the heart that is already the rating clears
+                        // it, otherwise a mis-click costs a trip to another
+                        // control.
                         library.setTrackRating(
                             trackRow.index,
                             trackRow.rowRating === hoveredStar + 1 ? 0 : hoveredStar + 1)

@@ -77,6 +77,19 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
     private var playerError: PlaybackException? = null
     private var volume = 1f
 
+    /**
+     * Repeat and shuffle, mirrored here because [SimpleBasePlayer] asks for them
+     * in the state snapshot rather than owning them.
+     *
+     * Shuffle is implemented in [advanceToNextItem] rather than left to Media3's
+     * `ShuffleOrder`: the timeline this player exposes is built from the playlist
+     * in order, so a shuffle order would have nothing to shuffle.  Choosing the
+     * next index by hand is three lines and keeps "next" and "what plays when the
+     * track ends" answering the same way.
+     */
+    private var repeatMode = Player.REPEAT_MODE_OFF
+    private var shuffleModeEnabled = false
+
     /** Position at [anchorRealtimeMs], or -1 when nothing is open. */
     private var anchorPositionMs = -1L
     private var anchorRealtimeMs = 0L
@@ -106,6 +119,8 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
             .setCurrentMediaItemIndex(currentIndex)
             .setContentPositionMs(positionSupplier())
             .setVolume(volume)
+            .setRepeatMode(repeatMode)
+            .setShuffleModeEnabled(shuffleModeEnabled)
             .setIsLoading(preparing)
 
         playerError?.let { builder.setPlayerError(it) }
@@ -236,10 +251,25 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
         seekCommand: Int,
     ): ListenableFuture<*> {
         val target = if (positionMs == C_TIME_UNSET) 0L else positionMs
-        if (mediaItemIndex != currentIndex) {
+        // "Next" and "previous" are seeks to an adjacent item, and Media3 computes
+        // that index from the timeline -- which is the playlist in order.  That is
+        // right for repeat, wrong for shuffle, so the index is recomputed here when
+        // shuffle is on.  Everything else (the scrubber, jumping to a row) keeps
+        // the index Media3 asked for.
+        val index = when {
+            !shuffleModeEnabled -> mediaItemIndex
+            seekCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM ||
+                seekCommand == Player.COMMAND_SEEK_TO_NEXT -> nextIndex(forward = true)
+                ?: mediaItemIndex
+            seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM ||
+                seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS -> nextIndex(forward = false)
+                ?: mediaItemIndex
+            else -> mediaItemIndex
+        }
+        if (index != currentIndex) {
             // Moving to another item goes through prepare, the same way the
             // first item did.
-            currentIndex = mediaItemIndex.coerceIn(0, maxOf(0, items.size - 1))
+            currentIndex = index.coerceIn(0, maxOf(0, items.size - 1))
             playbackState = Player.STATE_IDLE
             anchorPositionMs = target
             anchorRealtimeMs = SystemClock.elapsedRealtime()
@@ -256,6 +286,18 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
         return Futures.immediateVoidFuture()
     }
 
+    override fun handleSetRepeatMode(repeatMode: Int): ListenableFuture<*> {
+        this.repeatMode = repeatMode
+        invalidateState()
+        return Futures.immediateVoidFuture()
+    }
+
+    override fun handleSetShuffleModeEnabled(shuffleModeEnabled: Boolean): ListenableFuture<*> {
+        this.shuffleModeEnabled = shuffleModeEnabled
+        invalidateState()
+        return Futures.immediateVoidFuture()
+    }
+
     override fun handleSetVolume(volume: Float): ListenableFuture<*> {
         this.volume = volume
         scope.launch { player.setVolume(volume) }
@@ -264,6 +306,56 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
     }
 
     // --- internals ---------------------------------------------------------
+
+    /**
+     * The index a "next" or "previous" command should land on, or null when
+     * there is nowhere to go.
+     *
+     * Null is a real answer and the caller must respect it: at the last track
+     * with repeat off, "next" does nothing, and pretending otherwise is how a
+     * player ends up looping the first song when the user wanted silence.
+     */
+    private fun nextIndex(forward: Boolean): Int? {
+        if (items.isEmpty()) return null
+        if (items.size == 1) return if (repeatMode == Player.REPEAT_MODE_ALL) 0 else null
+        if (shuffleModeEnabled) {
+            // Uniform over the other items: a shuffle that can pick the current
+            // one is a shuffle that sometimes does nothing when you press next.
+            val pick = (0 until items.size).filter { it != currentIndex }
+            return pick.random()
+        }
+        val candidate = if (forward) currentIndex + 1 else currentIndex - 1
+        if (candidate in items.indices) return candidate
+        return if (repeatMode == Player.REPEAT_MODE_ALL) {
+            if (forward) 0 else items.size - 1
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Moves to [index] and starts playing it.
+     *
+     * Used when a track ends on its own, which is different from a user seek:
+     * there the user asked for a position, here the queue asked for the next
+     * song.  The old file is closed first for the same reason
+     * [handleSetMediaItems] does it -- the engine cannot open the next file while
+     * the previous one holds the output.
+     */
+    private fun advanceTo(index: Int) {
+        currentIndex = index.coerceIn(0, maxOf(0, items.size - 1))
+        playbackState = Player.STATE_IDLE
+        playerError = null
+        anchorPositionMs = 0L
+        anchorRealtimeMs = SystemClock.elapsedRealtime()
+        playWhenReady = true
+        invalidateState()
+        scope.launch {
+            player.closeFile()
+            lastEnginePlaying = false
+            handlePrepare()
+        }
+    }
 
     private suspend fun openCurrentItem() {
         val item = items.getOrNull(currentIndex)
@@ -277,24 +369,43 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
             return
         }
 
-        // Opening through a descriptor rather than a path is what makes
-        // content:// URIs work at all: the Storage Access Framework hands out a
-        // document id, not a filesystem path.  openFd() duplicates the fd, so the
-        // descriptor is closed here as soon as the call returns.
+        // Two ways in, and which one is right depends on where the URI came from.
         //
-        // The two nulls here mean opposite things and must not be merged: a null
-        // descriptor is the system refusing the URI, while a null return from
-        // openFd() is success (the engine reports failures as error strings).
-        // Treating the latter as an error made every file look unopenable.
-        val error = try {
-            val descriptor = appContext.contentResolver.openFileDescriptor(uri, "r")
-                ?: run {
-                    fail("这个文件打不开")
-                    return
+        // A file:// URI comes from the library, which stores real paths because
+        // that is what the scanner walks.  The resolver cannot open those -- there
+        // is no document behind the path -- so the path goes straight to the
+        // engine, which opens it with the same UTF-8 fopen the desktop build uses.
+        //
+        // Everything else is SAF: a content:// URI carries a document id, not a
+        // filesystem path, and the only way to read it is a descriptor.
+        // openFd() duplicates the fd, so the descriptor is closed here as soon as
+        // the call returns.
+        //
+        // The two nulls in the SAF branch mean opposite things and must not be
+        // merged: a null descriptor is the system refusing the URI, while a null
+        // return from openFd() is success (the engine reports failures as error
+        // strings).  Treating the latter as an error made every file look
+        // unopenable.
+        val error = if (uri.scheme == "file") {
+            val path = uri.path
+            if (path.isNullOrBlank()) {
+                fail("这一项没有可以打开的文件")
+                return
+            }
+            player.open(path)
+        } else {
+            try {
+                val descriptor = appContext.contentResolver.openFileDescriptor(uri, "r")
+                    ?: run {
+                        fail("这个文件打不开")
+                        return
+                    }
+                descriptor.use {
+                    player.openFd(it.fd, uri.lastPathSegment ?: "音频文件")
                 }
-            descriptor.use { player.openFd(it.fd, uri.lastPathSegment ?: "音频文件") }
-        } catch (failure: Exception) {
-            failure.message ?: "这个文件打不开"
+            } catch (failure: Exception) {
+                failure.message ?: "这个文件打不开"
+            }
         }
 
         if (error != null) {
@@ -393,6 +504,26 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
                 durationMs > 0 &&
                 positionMs >= durationMs - END_OF_TRACK_SLACK_MS
             if (ended) {
+                // A finished track is not the end of playback unless there is
+                // nowhere to go.  Repeat-one restarts this item; otherwise the
+                // queue decides, which is what makes the desktop's "play an album
+                // and walk away" behaviour work here too.
+                if (repeatMode == Player.REPEAT_MODE_ONE) {
+                    anchorPositionMs = 0L
+                    anchorRealtimeMs = SystemClock.elapsedRealtime()
+                    scope.launch {
+                        player.seekTo(0.0)
+                        player.play()
+                        lastEnginePlaying = true
+                        invalidateState()
+                    }
+                    return
+                }
+                val next = nextIndex(forward = true)
+                if (next != null) {
+                    advanceTo(next)
+                    return
+                }
                 playWhenReady = false
                 playbackState = Player.STATE_ENDED
                 lastEnginePlaying = false
@@ -435,6 +566,10 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
             .add(Player.COMMAND_SET_MEDIA_ITEM)
             .add(Player.COMMAND_CHANGE_MEDIA_ITEMS)
             .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            .add(Player.COMMAND_SET_REPEAT_MODE)
+            .add(Player.COMMAND_SET_SHUFFLE_MODE)
             .add(Player.COMMAND_SET_VOLUME)
             .build()
     }

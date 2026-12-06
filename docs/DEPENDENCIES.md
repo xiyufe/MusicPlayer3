@@ -42,12 +42,18 @@
 | --- | --- | --- | --- | --- |
 | **FFmpeg**（libavformat/libavcodec/libavutil/libswresample） | LGPL-2.1+（`--disable-gpl`） | 解码全部格式 | 唯一能覆盖从 MP3 到 DSD、APE、WavPack、DTS 的完整解码栈；libmpv 能做的它都能做，反过来不成立 | libmpv（GPL 主体、无交叉淡化、是"整机"不是零件）；dr_libs（格式太少，无 APE/DSD）；miniaudio 自带解码器（只够 WAV/FLAC/MP3 子集） |
 | **miniaudio** | 公有领域 或 MIT-0（二选一） | 音频设备封装 | 单头文件、零构建成本、后端覆盖 WASAPI（含独占）与 AAudio/OpenSL | PortAudio（老牌但构建麻烦、Android 支持弱）；自己写 WASAPI + AAudio（两套平台代码几百行，收益为零） |
-| **TagLib** | LGPL-2.1 或 MPL-2.0（双许可） | 读写元数据与封面 | 标签格式支持最全（ID3v1/v2、APE、Vorbis Comment、MP4、ASF），**且能写**——我们要做编辑标签 | 只用 FFmpeg 的 metadata（读可以，写不行，且它把标签当通用字典不是领域模型） |
+| **TagLib**（2.3.2；Windows 走 pkg-config，Android 用源码 vendor 进 `third_party/taglib/`） | LGPL-2.1 或 MPL-2.0（双许可，取 LGPL 分支） | 读写元数据与封面，**两端同一个后端** | 标签格式支持最全（ID3v1/v2、APE、Vorbis Comment、MP4、ASF），**且能写**——我们要做编辑标签（T-B07），也要读封面（T-C09） | 只用 FFmpeg 的 metadata（读可以，写不行，它把标签当通用字典不是领域模型，而且和 TagLib 的解析规则一旦分叉，同一首曲子在两端的标题/音轨号会不一样） |
 | **SQLite**（3.54.1；Windows 走 pkg-config，Android 用源码 vendor 进 `third_party/sqlite/`） | 公有领域 | 曲库 | 唯一合理选择：单文件、零运维、事务可靠、跨平台一致。**Android 必须 vendor**：NDK 28.2 的 sysroot 里没有 `sqlite3.h` 也没有 `libsqlite3`，而 `/system/lib64/libsqlite.so` 是平台私有库、不在 NDK 稳定 ABI 内，链接它等于赌下一个系统版本。vendor 的是官方 amalgamation（`sqlite3.c` + `sqlite3.h` 两个文件，9.6 MB 源码），编进 `libmp3jni.so` 后 arm64 只涨 **+0.75 MB**（20 MB 预算的 3.75%） | 自己写存储（自杀）；LMDB（无 SQL，统计查询要手写）；链系统 `/system/lib64/libsqlite.so`（私有 ABI，见左） |
 | **utf8proc**（2.12.0，源码 vendor 进 `third_party/utf8proc/`，静态编进 core） | MIT | NFC/NFKC 归一化、大小写折叠 | `name_norm`（DATA_MODEL §3.1）需要 NFKC + 全量 Unicode 大小写折叠。**Unicode 大小写映射表有两千多个条目且随 Unicode 版本变**——自己维护是纯负债 | 自写映射表（版本跟进是大坑）；ICU（正确但约 30 MB，见 §4） |
 | **uchardet** | MPL-1.1 / GPL-2.0+ / LGPL-2.1+（三选一，取 LGPL） | `.lrc` 编码探测 | `.lrc` 没有统一编码（DATA_MODEL §2.12），必须猜。它是 Mozilla 通用编码探测器的 C 移植，是这件事的既定答案 | 自己写 GB18030/Shift-JIS 判别（准确率会差很多）；ICU（体积）；iconv（只能转换，不能探测） |
 | **nlohmann/json** | MIT | 智能播放列表 `smart_query`、设置、同步载荷 | 头部单文件、API 自然、错误信息可读。我们解析的是几百字节的小 JSON，性能不是问题 | rapidjson（快但 API 啰嗦）；simdjson（为 GB/s 设计，我们不需要）；自写 JSON 解析器（解析器是最不该自己写的东西之一） |
 | **小体积 SHA-256** | 自写（FIPS 180-4，约 150 行） | 曲目指纹（DATA_MODEL §4） | 只需要一个函数，不需要整条密码学栈；写成 `core/src/sha256.cpp` 而不是引入库，是因为曲库必须能在**没有 FFmpeg**的构建里工作（`av_sha_*` 在 avutil 里，拉进来就是 25 MB） | OpenSSL（为一个哈希拖进 3 MB 与一堆历史包袱）；libsodium（同样太重）；用 avutil 的 `av_sha_*`（把曲库绑死在 FFmpeg 上） |
+
+**TagLib 为什么两端都自己编。** Windows 用 MSYS2 的 2.3.2（pkg-config 能找到，`libtag-2.dll` 1.2 MB）。Android 不能：NDK 没有 pkg-config，仓库里也没有 TagLib，所以源码 vendor 进 `third_party/taglib/`（3.4 MB，含 `3rdparty/utfcpp/`，那是 TagLib 的硬依赖），在 `core/CMakeLists.txt` 里用 `add_subdirectory` 编成静态库 `libtag.a`（arm64 34.5 MB 未 strip），接进 `libmp3jni.so`。
+
+为什么不用 APK 里已有的 FFmpeg 读标签（曾经这么做过）：读得出来，但**写不回去**（T-B07 编辑标签要用），而且两套解析规则一旦分叉，同一首曲子在两端的标题/音轨号会不一样——这种 bug 极难查，因为两端各自都「对」。用一个后端就没有这个问题。
+
+代价写清楚：**APK 体积**。`libmp3jni.so` 从约 20 MB 涨到 37.4 MB（arm64 debug，未 strip），release 打包后按 `docs/DEPENDENCIES.md` §6 的 20 MB 预算重新核算。这是有意的交换：两端行为一致比省十几 MB 重要。
 
 **指纹为什么是 SHA-256 而不是 xxHash / CityHash。** 这两个是更快，实测也确实快一个数量级——同一台 arm64 真机、8 MiB 热缓冲、`-O2`：
 
@@ -170,7 +176,7 @@
 
 | 目标 | 预算 | 现状 |
 | --- | --- | --- |
-| Android APK（发布签名） | ≤ 20 MB | **实测 15,788,169 B（15.1 MiB）**，arm64 单 ABI，含 FFmpeg 2.0 MB（§6.2）与 SQLite 0.75 MB。Compose 的 dex 占 25.4 MB 未压缩、压缩后约 11 MB。**曾经的 21.0 MB 是个配置 bug**：`packaging.jniLibs.keepDebugSymbols` 写在 `debug {}` 块里，但它是全局 packaging 选项，于是 release 也背了 6.64 MB 的 `.debug_*` 段（`libmp3jni.so` 7.85 MB vs strip 后 1.21 MB）。现在符号走 AGP 的 `ndk { debugSymbolLevel = "FULL" }`，单独产出 `native-debug-symbols.zip`（1.76 MB），不进 APK |
+| Android APK（发布签名） | ≤ 20 MB | **实测 17,901,777 B（17.1 MiB）**，arm64 单 ABI，含 FFmpeg 2.0 MB（§6.2）、SQLite 0.75 MB 与 TagLib 约 2.0 MB（2026-12-05 起两端统一用 TagLib，见 §3.1）。TagLib 前是 15,788,169 B；strip 后 `libmp3jni.so` 从约 1.2 MB 涨到 4.76 MB，压缩进 APK 后约 +2.0 MB。Compose 的 dex 占 25.4 MB 未压缩、压缩后约 11 MB。**曾经的 21.0 MB 是个配置 bug**：`packaging.jniLibs.keepDebugSymbols` 写在 `debug {}` 块里，但它是全局 packaging 选项，于是 release 也背了 6.64 MB 的 `.debug_*` 段（`libmp3jni.so` 7.85 MB vs strip 后 1.21 MB）。现在符号走 AGP 的 `ndk { debugSymbolLevel = "FULL" }`，单独产出 `native-debug-symbols.zip`（1.76 MB），不进 APK |
 | Android 装完占用 | ≤ 40 MB | — |
 | Windows 安装包 | ≤ 40 MB | Qt 动态链接 + 精简 FFmpeg 约 30 MB（FFmpeg 部分实测 2.07 MB） |
 | Windows 装完占用 | ≤ 90 MB | — |
@@ -374,19 +380,20 @@ endif()
 | Compose 与 AndroidX 版本强耦合 | Gradle 依赖对齐出问题 | 用 Gradle version catalog 集中管理，不散落各模块 |
 | Qt 6 小版本间的 QML 行为差异 | Windows UI 升级后样式漂移 | 锁定 Qt 次版本；升级时人工过一遍界面 |
 | 第三方库成为供应链风险（投毒、撤包） | 构建突然不可复现 | 关键依赖锁到 commit/tag，vendor 进 `third_party/` 的保留源码 |
+| Android 上 `read_metadata()` 失败被当成致命错误 | 扫描「成功」但一首都没进库（T-B35 实测踩过） | `LibraryStore::register_file()` 只把 `NotSupported` 降级为空元数据，其余错误照旧返回；扫描摘要里 `failed_files` 单独计数 |
 
 ## 9. 一张总表
 
 | 名称 | 层 | 许可证 | 引入方式 | 是否已在仓库 |
 | --- | --- | --- | --- | --- |
 | FFmpeg | Core | LGPL-2.1+ | vendored 音频专用构建：win64（Windows）、arm64-v8a（Android）；pkg-config 为备选 | **已引入**（`third_party/ffmpeg-audio/`） |
-| miniaudio | Core | PD / MIT-0 | vendor 单头文件 | 未引入 |
-| TagLib | Core | LGPL-2.1 | pkg-config | 未引入 |
+| miniaudio | Core | PD / MIT-0 | vendor 单头文件（`third_party/miniaudio/`） | **已引入** |
+| TagLib | Core | LGPL-2.1 | Windows：pkg-config（MSYS2 2.3.2）；Android：vendor 源码（`third_party/taglib/`，2.3.2） | **已引入**（Windows 2026-11 起；Android 源码 vendor，2026-12-05） |
 | SQLite | Core | PD | Windows：pkg-config / 系统；Android：vendor amalgamation（`third_party/sqlite/`，3.54.1） | **已引入**（Windows 3.54.1 走 pkg-config；Android 源码 vendor，2026-12-04） |
-| utf8proc | Core | MIT | vendor 源码或 pkg-config | 未引入 |
+| utf8proc | Core | MIT | vendor 源码（`third_party/utf8proc/`） | **已引入** |
 | uchardet | Core | LGPL-2.1+（**不取 MPL-1.1**） | vendor 源码 | 未引入 |
 | nlohmann/json | Core | MIT | vendor 单头文件 | 未引入 |
-| SHA-256 | Core | PD | vendor 单文件 | 未引入 |
+| SHA-256 | Core | PD | 自己写（`core/src/sha256.cpp`，FIPS 180-4） | **已实现** |
 | Qt 6 (qtbase, qtdeclarative) | App/UI（Windows） | GPL-3.0 | 动态链接 | 未引入 |
 | Media3（`media3-session`） | App（Android） | Apache-2.0 | Gradle | **已引入**（1.11.1，2026-12-04；只取 `media3-session`，连带 `media3-common`/`media3-datasource`/`media3-database`） |
 | Compose + Material3 | UI（Android） | Apache-2.0 | Gradle | 未引入 |
