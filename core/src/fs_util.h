@@ -41,7 +41,7 @@ std::int64_t file_size_of(std::FILE* file);
 /// its size would double the cost of a scan on a 100k-file tree.
 ///
 /// `mtime_ms` is milliseconds since the Unix epoch, not seconds.  The racy
-/// protection in docs/DATA_MODEL.md 2.5 compares it against a verification
+/// protection in docs/DataModel.md 2.5 compares it against a verification
 /// timestamp with a 2000 ms window, which only means something in the same
 /// unit as `fp_verified_at`.
 struct FileStat {
@@ -73,7 +73,7 @@ struct DirEntry {
 /// folder it cannot open is skipped with a warning, not treated as deleted
 /// content.  "." and ".." are omitted.  Order is whatever the OS returns.
 ///
-/// Hidden entries are included on purpose -- docs/DATA_MODEL.md 2.8.1.3 says
+/// Hidden entries are included on purpose -- docs/DataModel.md 2.8.1.3 says
 /// the folder tree shows hidden directories, and a music folder starting with
 /// '.' is unusual but not something to silently drop.
 bool list_directory(const std::string& utf8_dir, std::vector<DirEntry>& out);

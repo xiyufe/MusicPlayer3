@@ -17,10 +17,10 @@ an app.
 
 Compiled with the trim flags in `core/CMakeLists.txt` (no FTS, no JSON, no
 RTREE, no virtual tables) it adds about 0.75 MB to `libmp3jni.so` on arm64 --
-3.75% of the 20 MB release budget (docs/DEPENDENCIES.md section 6). The full
+3.75% of the 20 MB release budget (docs/Dependencise.md section 3). The full
 feature set would be 1.07 MB; the trim list is exactly what this project does
 not use, and `tracks_search` is a plain table rather than an FTS5 index
-(docs/ARCHITECTURE.md section 8).
+(docs/Architecture.md section 8).
 
 ## Licence
 

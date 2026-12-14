@@ -6,7 +6,7 @@
 // A decoder turns a compressed file into a stream of PCM frames.  The
 // interface is pull-based and single-threaded per instance: the audio thread
 // calls read() and must never block for long, so implementations buffer ahead
-// internally (see the decode-ahead design in docs/ARCHITECTURE.md).
+// internally (see the decode-ahead design in docs/Architecture.md).
 
 #pragma once
 

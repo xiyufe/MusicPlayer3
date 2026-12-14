@@ -12,7 +12,7 @@
 // 411 distinct toneless syllables, 10 characters with no reading in ICU
 // (all extremely rare); those map to kNoSyllable and sort by code point.
 //
-// Polyphones keep the first reading only, per docs/DATA_MODEL.md 3.2:
+// Polyphones keep the first reading only, per docs/DataModel.md 3.2:
 // stable and adjacent beats "sometimes right, sometimes wrong".
 
 #include "pinyin_data.h"

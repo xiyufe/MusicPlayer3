@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -46,12 +47,30 @@
 #include "mp3/library.h"
 #include "mp3/library_folders.h"
 #include "mp3/library_scanner.h"
+#include "mp3/play_queue.h"
+#include "mp3/play_queue_store.h"
+#include "mp3/play_stats.h"
 #include "mp3/player.h"
+#include "mp3/playlist.h"
+#include "mp3/settings.h"
 
 namespace {
 
+using mp3::GroupKind;
+using mp3::LibraryGroup;
+using mp3::LibraryStore;
+using mp3::PlayEndReason;
 using mp3::Player;
+using mp3::PlayHistoryRow;
+using mp3::PlaylistInfo;
+using mp3::PlaylistItem;
+using mp3::PlayRecord;
+using mp3::PlayTotals;
+using mp3::PlayTopEntry;
 using mp3::Status;
+using mp3::TrackFilter;
+using mp3::TrackQuery;
+using mp3::TrackSort;
 
 // --- String conversion -----------------------------------------------------
 //
@@ -434,28 +453,48 @@ Java_com_musicplayer3_audio_NativeBridge_nativeSupportedExtensions(JNIEnv* env, 
 namespace {
 
 using mp3::LibraryFolder;
+using mp3::LibraryFolderEntry;
 using mp3::LibraryFolderStore;
 using mp3::LibraryScanner;
-using mp3::LibraryStore;
 using mp3::ScanPhase;
 using mp3::ScanProgress;
 using mp3::ScanResult;
-using mp3::Status;
-using mp3::TrackFilter;
 using mp3::TrackInfo;
-using mp3::TrackQuery;
-using mp3::TrackSort;
+using mp3::AddItemsResult;
+using mp3::PlaylistStore;
+using mp3::PlayQueueStore;
+using mp3::QueueEntry;
+using mp3::QueueOrigin;
+using mp3::PlayQueue;
+using mp3::parse_origin;
+using mp3::SettingsStore;
+using mp3::PlayStatsStore;
+using mp3::RecordResult;
+using mp3::origin_name;
 
 /// Fields per row in the array returned by nativeLibraryTracks().
 ///
 /// Kept as a plain constant with a comment rather than an enum because both
 /// sides index it numerically: NativeBridge.kt documents the same order, and the
 /// one thing that must never happen is the two lists disagreeing.
-constexpr jsize kTrackStride = 16;
+///
+/// `fingerprint` and `work_key` are appended at the end rather than slotted in
+/// where they sit in mp3::TrackInfo.  Appending keeps every existing index
+/// valid, which matters because the order is a contract maintained by hand on
+/// two sides of a boundary the compiler cannot check.
+constexpr jsize kTrackStride = 18;
 
 /// Fields per row in the array returned by nativeLibraryFolders(): path, then
 /// "1"/"0" for checked.
 constexpr jsize kFolderStride = 2;
+
+/// Fields per row in the array returned by nativeLibraryFolderEntries():
+/// name, full path, track count, total duration in milliseconds.
+///
+/// The counts cover the whole subtree, which is the number the row shows;
+/// keeping them out of the track query means one row costs one int rather
+/// than a second round trip per folder.
+constexpr jsize kFolderEntryStride = 4;
 
 struct LibraryHandle {
     std::string db_path;
@@ -463,6 +502,10 @@ struct LibraryHandle {
     LibraryScanner scanner;        ///< scan thread only
     LibraryFolderStore folders;    ///< caller thread
     LibraryStore store;            ///< caller thread
+    PlaylistStore playlists;       ///< caller thread
+    PlayQueueStore queue;          ///< caller thread
+    SettingsStore settings;        ///< caller thread; must open before stats
+    PlayStatsStore stats;          ///< caller thread
 
     std::thread worker;
     std::atomic<bool> cancel{false};
@@ -590,6 +633,30 @@ Java_com_musicplayer3_audio_NativeBridge_nativeLibraryOpen(JNIEnv* env, jclass, 
             throw_illegal_state(env, "cannot open library: " + status.message());
             return;
         }
+        status = library->playlists.open(path);
+        if (!status) {
+            throw_illegal_state(env, "cannot open playlists: " + status.message());
+            return;
+        }
+        status = library->queue.open(path);
+        if (!status) {
+            throw_illegal_state(env, "cannot open queue: " + status.message());
+            return;
+        }
+        // Settings before stats, and not the other way round: PlayStatsStore
+        // refuses every write when the device id is missing, and the device id
+        // is minted by SettingsStore::open().  The desktop opens them in this
+        // order for the same reason.
+        status = library->settings.open(path);
+        if (!status) {
+            throw_illegal_state(env, "cannot open settings: " + status.message());
+            return;
+        }
+        status = library->stats.open(path);
+        if (!status) {
+            throw_illegal_state(env, "cannot open play stats: " + status.message());
+            return;
+        }
 
         handle = static_cast<jlong>(reinterpret_cast<std::intptr_t>(library.release()));
     });
@@ -656,6 +723,115 @@ Java_com_musicplayer3_audio_NativeBridge_nativeLibraryFolders(JNIEnv* env, jclas
             set_string(env, result, i * kFolderStride, node.path);
             set_string(env, result, i * kFolderStride + 1, node.checked ? "1" : "0");
         }
+    });
+    return result;
+}
+
+/// Fields per row in the array returned by nativeLibraryFolderEntries(): the
+/// folder's own name, its full path, the track count and the total duration of
+/// everything below it.
+///
+/// These rows come out of the library, not out of the filesystem: a folder
+/// that the scanner never walked has nothing to show here.  That is the point.
+/// The hierarchy is a second way to read the same scanned tracks, so a row can
+/// never offer a track the library does not have.
+///
+/// Both list calls return the same stride so Kotlin has one reader.
+///
+/// Counts are over the whole subtree, which is what the row displays; see
+/// LibraryStore::load_subfolders() for the query.
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeLibraryFolderRoots(JNIEnv* env, jclass,
+                                                                 jlong handle)
+{
+    jobjectArray result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        std::vector<LibraryFolderEntry> entries;
+        const Status status = library->store.load_folder_roots(entries);
+        if (!status) {
+            throw_illegal_state(env, status.message());
+            return;
+        }
+        const jsize rows = static_cast<jsize>(entries.size());
+        result = new_string_array(env, rows * kFolderEntryStride);
+        if (result == nullptr) return;
+        for (jsize i = 0; i < rows; ++i) {
+            const LibraryFolderEntry& entry = entries[static_cast<std::size_t>(i)];
+            const jsize base = i * kFolderEntryStride;
+            set_string(env, result, base, entry.name);
+            set_string(env, result, base + 1, entry.path);
+            set_string(env, result, base + 2, std::to_string(entry.track_count));
+            set_string(env, result, base + 3, std::to_string(entry.duration_ms));
+        }
+    });
+    return result;
+}
+
+/// Subfolders of [folder], same stride and same meanings as the roots call.
+///
+/// Only one level: each row is a direct child, and the counts are its subtree.
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeLibraryFolderEntries(JNIEnv* env, jclass,
+                                                                   jlong handle, jstring folder)
+{
+    jobjectArray result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        std::vector<LibraryFolderEntry> entries;
+        const Status status = library->store.load_subfolders(to_utf8(env, folder), entries);
+        if (!status) {
+            throw_illegal_state(env, status.message());
+            return;
+        }
+        const jsize rows = static_cast<jsize>(entries.size());
+        result = new_string_array(env, rows * kFolderEntryStride);
+        if (result == nullptr) return;
+        for (jsize i = 0; i < rows; ++i) {
+            const LibraryFolderEntry& entry = entries[static_cast<std::size_t>(i)];
+            const jsize base = i * kFolderEntryStride;
+            set_string(env, result, base, entry.name);
+            set_string(env, result, base + 1, entry.path);
+            set_string(env, result, base + 2, std::to_string(entry.track_count));
+            set_string(env, result, base + 3, std::to_string(entry.duration_ms));
+        }
+    });
+    return result;
+}
+
+/// Two longs: the track count and the total duration below [folder].
+///
+/// The header of a folder screen shows the same number its row in the parent
+/// screen showed, and this is how it gets it without loading the tracks.
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeLibraryFolderSummary(JNIEnv* env, jclass,
+                                                                   jlong handle, jstring folder)
+{
+    jlongArray result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        int tracks = 0;
+        std::int64_t duration_ms = 0;
+        const Status status =
+            library->store.folder_summary(to_utf8(env, folder), tracks, duration_ms);
+        if (!status) {
+            throw_illegal_state(env, status.message());
+            return;
+        }
+        const jlong values[2] = {static_cast<jlong>(tracks), static_cast<jlong>(duration_ms)};
+        result = new_long_array(env, values, 2);
     });
     return result;
 }
@@ -827,20 +1003,36 @@ Java_com_musicplayer3_audio_NativeBridge_nativeLibraryScanError(JNIEnv* env, jcl
     return result;
 }
 
-/// One page of tracks, flat array of stride 16:
+/// One page of tracks, flat array of stride 18:
 ///   id, title, artist, album, duration_ms, track_no, disc_no, year, genre,
-///   codec, bitrate, sample_rate, channels, rating, has_local_file (0/1), path.
+///   codec, bitrate, sample_rate, channels, rating, has_local_file (0/1), path,
+///   fingerprint, work_key.
 ///
-/// Sorted by title in pinyin order, which is the same default the desktop uses
-/// for a library with no other instruction.
+/// The last two exist so the player can write a play record for the row it is
+/// playing: `mp3::PlayRecord` is keyed by fingerprint (and by work_key when the
+/// library could work out which performances are the same piece), and asking for
+/// them again at record time would be a second query on the playback thread for
+/// something the list already had.
+///
+/// The arguments mirror mp3::TrackQuery one for one.  It is a long parameter
+/// list, and it stays that way on purpose: every field has a different type and
+/// a different meaning, so packing them into an int[] would trade a readable
+/// signature for an index that has to be kept in sync by hand -- exactly the
+/// drift the flat-array decision above was meant to avoid.
 ///
 /// An empty [search] lists everything; a non-empty one narrows the page to
 /// tracks whose title, artist or album contains it.  The matching happens in
 /// SQL against the `tracks_search` table, not here, because it has to apply to
 /// the whole library rather than to the page the UI happens to hold.
+///
+/// [filter] is mp3::TrackFilter: 0 all, 1 artist, 2 album, 3 genre, 4 year,
+/// 5 folder, 6 search, 7 album+artist.  Only the fields that filter reads need
+/// to be filled in; the rest are ignored.
 extern "C" JNIEXPORT jobjectArray JNICALL
-Java_com_musicplayer3_audio_NativeBridge_nativeLibraryTracks(JNIEnv* env, jclass, jlong handle,
-                                                             jstring search, jint offset, jint limit)
+Java_com_musicplayer3_audio_NativeBridge_nativeLibraryTracks(
+    JNIEnv* env, jclass, jlong handle, jint filter, jlong artist_id, jlong album_id, jstring genre,
+    jint year, jstring folder, jstring search, jint sort, jboolean ascending, jint offset,
+    jint limit)
 {
     jobjectArray result = nullptr;
     guarded(env, [&] {
@@ -851,13 +1043,18 @@ Java_com_musicplayer3_audio_NativeBridge_nativeLibraryTracks(JNIEnv* env, jclass
         }
 
         TrackQuery query;
-        query.filter = TrackFilter::All;
-        query.sort = TrackSort::Title;
-        query.ascending = true;
+        query.filter = static_cast<TrackFilter>(filter);
+        query.artist_id = static_cast<std::int64_t>(artist_id);
+        query.album_id = static_cast<std::int64_t>(album_id);
+        query.genre = to_utf8(env, genre);
+        query.year = year;
+        query.folder = to_utf8(env, folder);
+        query.search = to_utf8(env, search);
+        query.sort = static_cast<TrackSort>(sort);
+        query.ascending = ascending != JNI_FALSE;
         query.offset = offset;
         query.limit = limit;
         query.only_present = true;
-        query.search = to_utf8(env, search);
 
         std::vector<TrackInfo> rows;
         int total = 0;
@@ -889,6 +1086,8 @@ Java_com_musicplayer3_audio_NativeBridge_nativeLibraryTracks(JNIEnv* env, jclass
             set_string(env, result, base + 13, std::to_string(track.rating));
             set_string(env, result, base + 14, track.has_local_file ? "1" : "0");
             set_string(env, result, base + 15, track.path);
+            set_string(env, result, base + 16, track.fingerprint);
+            set_string(env, result, base + 17, track.work_key);
         }
     });
     return result;
@@ -902,7 +1101,9 @@ Java_com_musicplayer3_audio_NativeBridge_nativeLibraryTracks(JNIEnv* env, jclass
 /// of the current filter, not of the library.
 extern "C" JNIEXPORT jint JNICALL
 Java_com_musicplayer3_audio_NativeBridge_nativeLibraryTrackCount(JNIEnv* env, jclass, jlong handle,
-                                                                jstring search)
+                                                                jint filter, jlong artist_id,
+                                                                jlong album_id, jstring genre, jint year,
+                                                                jstring folder, jstring search)
 {
     jint result = 0;
     guarded(env, [&] {
@@ -913,14 +1114,19 @@ Java_com_musicplayer3_audio_NativeBridge_nativeLibraryTrackCount(JNIEnv* env, jc
         }
 
         TrackQuery query;
-        query.filter = TrackFilter::All;
+        query.filter = static_cast<TrackFilter>(filter);
+        query.artist_id = static_cast<std::int64_t>(artist_id);
+        query.album_id = static_cast<std::int64_t>(album_id);
+        query.genre = to_utf8(env, genre);
+        query.year = year;
+        query.folder = to_utf8(env, folder);
+        query.search = to_utf8(env, search);
         query.sort = TrackSort::Title;
         query.ascending = true;
         query.offset = 0;
         // One row is enough: `total` is counted separately from the page.
         query.limit = 1;
         query.only_present = true;
-        query.search = to_utf8(env, search);
 
         std::vector<TrackInfo> rows;
         int total = 0;
@@ -958,6 +1164,744 @@ Java_com_musicplayer3_audio_NativeBridge_nativeLibrarySetRating(JNIEnv* env, jcl
         const Status status =
             library->store.set_track_rating(static_cast<std::int64_t>(track_id), rating);
         result = to_jstring(env, status.ok() ? std::string_view{} : status.message());
+    });
+    return result;
+}
+
+// --- Groups ----------------------------------------------------------------
+
+/// Fields per row in the array returned by nativeLibraryGroups().
+constexpr jsize kGroupStride = 5;
+
+/// One row of the library's artist / album / artist-album / genre / year lists.
+///
+/// [kind] is mp3::GroupKind: 0 artist, 1 album, 2 artist+album, 3 genre,
+/// 4 year.  Stride 5: id, name, detail, track_count, detail_id.
+///
+/// `detail` and `detail_id` are only meaningful for kind 2, where the same album
+/// title can appear several times (once per performing artist).  Everything else
+/// leaves them empty and 0.  They are sent anyway rather than left out of the
+/// stride, because a row whose width depends on the kind is a row the caller has
+/// to special-case before it can even read the id.
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeLibraryGroups(JNIEnv* env, jclass, jlong handle,
+                                                             jint kind)
+{
+    jobjectArray result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+
+        std::vector<LibraryGroup> rows;
+        const Status status = library->store.load_groups(static_cast<GroupKind>(kind), rows);
+        if (!status) {
+            throw_illegal_state(env, status.message());
+            return;
+        }
+
+        const jsize count = static_cast<jsize>(rows.size());
+        result = new_string_array(env, count * kGroupStride);
+        if (result == nullptr) return;
+        for (jsize i = 0; i < count; ++i) {
+            const LibraryGroup& group = rows[static_cast<std::size_t>(i)];
+            const jsize base = i * kGroupStride;
+            set_string(env, result, base, std::to_string(group.id));
+            set_string(env, result, base + 1, group.name);
+            set_string(env, result, base + 2, group.detail);
+            set_string(env, result, base + 3, std::to_string(group.track_count));
+            set_string(env, result, base + 4, std::to_string(group.detail_id));
+        }
+    });
+    return result;
+}
+
+// --- Playlists -------------------------------------------------------------
+
+/// Fields per row in the array returned by nativePlaylists().
+constexpr jsize kPlaylistStride = 5;
+
+/// Fields per row in the array returned by nativePlaylistItems().
+constexpr jsize kPlaylistItemStride = 8;
+
+/// All playlists, stride 5: uid, name, item_count, created_at, updated_at.
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativePlaylists(JNIEnv* env, jclass, jlong handle)
+{
+    jobjectArray result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+
+        std::vector<PlaylistInfo> rows;
+        const Status status = library->playlists.list_playlists(rows);
+        if (!status) {
+            throw_illegal_state(env, status.message());
+            return;
+        }
+
+        const jsize count = static_cast<jsize>(rows.size());
+        result = new_string_array(env, count * kPlaylistStride);
+        if (result == nullptr) return;
+        for (jsize i = 0; i < count; ++i) {
+            const PlaylistInfo& info = rows[static_cast<std::size_t>(i)];
+            const jsize base = i * kPlaylistStride;
+            set_string(env, result, base, info.uid);
+            set_string(env, result, base + 1, info.name);
+            set_string(env, result, base + 2, std::to_string(info.item_count));
+            set_string(env, result, base + 3, std::to_string(info.created_at));
+            set_string(env, result, base + 4, std::to_string(info.updated_at));
+        }
+    });
+    return result;
+}
+
+/// The tracks of one playlist, in list order, stride 8:
+///   item_uid, track_id, path, title, artist, album, duration_ms, order_key.
+///
+/// `track_id` is 0 when the library no longer has the file; the row still comes
+/// back, with an empty title, so the interface can show the file name and grey
+/// it out instead of the entry disappearing.
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativePlaylistItems(JNIEnv* env, jclass, jlong handle,
+                                                             jstring playlist_uid)
+{
+    jobjectArray result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+
+        std::vector<PlaylistItem> rows;
+        const Status status = library->playlists.list_items(to_utf8(env, playlist_uid), rows);
+        if (!status) {
+            throw_illegal_state(env, status.message());
+            return;
+        }
+
+        const jsize count = static_cast<jsize>(rows.size());
+        result = new_string_array(env, count * kPlaylistItemStride);
+        if (result == nullptr) return;
+        for (jsize i = 0; i < count; ++i) {
+            const PlaylistItem& item = rows[static_cast<std::size_t>(i)];
+            const jsize base = i * kPlaylistItemStride;
+            set_string(env, result, base, item.uid);
+            set_string(env, result, base + 1, std::to_string(item.track_id));
+            set_string(env, result, base + 2, item.path);
+            set_string(env, result, base + 3, item.title);
+            set_string(env, result, base + 4, item.artist);
+            set_string(env, result, base + 5, item.album);
+            set_string(env, result, base + 6, std::to_string(item.duration_ms));
+            set_string(env, result, base + 7, std::to_string(item.order_key));
+        }
+    });
+    return result;
+}
+
+/// Creates a playlist.  Empty string on success, otherwise the error.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativePlaylistCreate(JNIEnv* env, jclass, jlong handle,
+                                                              jstring name)
+{
+    jstring result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        std::string uid;
+        const Status status = library->playlists.create_playlist(to_utf8(env, name), &uid);
+        result = to_jstring(env, status.ok() ? std::string_view{} : status.message());
+    });
+    return result;
+}
+
+/// Renames a playlist.  Empty string on success, otherwise the error.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativePlaylistRename(JNIEnv* env, jclass, jlong handle,
+                                                              jstring playlist_uid, jstring name)
+{
+    jstring result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        const Status status =
+            library->playlists.rename_playlist(to_utf8(env, playlist_uid), to_utf8(env, name));
+        result = to_jstring(env, status.ok() ? std::string_view{} : status.message());
+    });
+    return result;
+}
+
+/// Deletes a playlist and its items.  Empty string on success, otherwise the error.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativePlaylistDelete(JNIEnv* env, jclass, jlong handle,
+                                                              jstring playlist_uid)
+{
+    jstring result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        const Status status = library->playlists.delete_playlist(to_utf8(env, playlist_uid));
+        result = to_jstring(env, status.ok() ? std::string_view{} : status.message());
+    });
+    return result;
+}
+
+/// Appends file paths to a playlist.  Returns the number of items added.
+///
+/// Paths are enough: PlaylistStore::add_items() registers each one with the
+/// library itself, so the caller does not have to look up a track id first.
+/// Duplicates are counted and dropped by the store, which is why the return
+/// value can be smaller than the number of paths passed in.
+extern "C" JNIEXPORT jint JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativePlaylistAddPaths(JNIEnv* env, jclass, jlong handle,
+                                                                jstring playlist_uid,
+                                                                jobjectArray paths)
+{
+    jint result = -1;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+
+        const jsize count = paths == nullptr ? 0 : env->GetArrayLength(paths);
+        std::vector<PlaylistItem> items;
+        items.reserve(static_cast<std::size_t>(count));
+        for (jsize i = 0; i < count; ++i) {
+            auto text = static_cast<jstring>(env->GetObjectArrayElement(paths, i));
+            PlaylistItem item;
+            item.path = to_utf8(env, text);
+            env->DeleteLocalRef(text);
+            if (!item.path.empty()) items.push_back(std::move(item));
+        }
+
+        AddItemsResult added;
+        const Status status =
+            library->playlists.add_items(to_utf8(env, playlist_uid), items, added);
+        if (!status) {
+            throw_illegal_state(env, status.message());
+            return;
+        }
+        result = static_cast<jint>(added.added);
+    });
+    return result;
+}
+
+/// Removes one item from a playlist.  Empty string on success.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativePlaylistRemoveItem(JNIEnv* env, jclass, jlong handle,
+                                                                  jstring item_uid)
+{
+    jstring result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        const Status status = library->playlists.remove_item(to_utf8(env, item_uid));
+        result = to_jstring(env, status.ok() ? std::string_view{} : status.message());
+    });
+    return result;
+}
+
+// --- Play queue ------------------------------------------------------------
+
+/// Fields per row in the array returned by nativeQueueEntries().
+constexpr jsize kQueueStride = 10;
+
+/// The saved queue, stride 10:
+///   uid, path, origin, track_id, title, artist, album, duration_ms,
+///   fingerprint, work_key.
+///
+/// `track_id` 0 means the library does not have this file any more: the row is
+/// still there, unplayable, with no tags.  `fingerprint` and `work_key` come
+/// from the library for the same reason -- the player needs them to write a play
+/// record and should not open a second connection to ask what it just played.
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeQueueEntries(JNIEnv* env, jclass, jlong handle)
+{
+    jobjectArray result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+
+        std::vector<QueueEntry> rows;
+        const Status status = library->queue.load(rows, nullptr);
+        if (!status) {
+            throw_illegal_state(env, status.message());
+            return;
+        }
+
+        const jsize count = static_cast<jsize>(rows.size());
+        result = new_string_array(env, count * kQueueStride);
+        if (result == nullptr) return;
+        for (jsize i = 0; i < count; ++i) {
+            const QueueEntry& entry = rows[static_cast<std::size_t>(i)];
+            const jsize base = i * kQueueStride;
+            set_string(env, result, base, entry.uid);
+            set_string(env, result, base + 1, entry.path);
+            set_string(env, result, base + 2, origin_name(entry.origin));
+            set_string(env, result, base + 3, std::to_string(entry.track_id));
+            set_string(env, result, base + 4, entry.title);
+            set_string(env, result, base + 5, entry.artist);
+            set_string(env, result, base + 6, entry.album);
+            set_string(env, result, base + 7, std::to_string(entry.duration_ms));
+            set_string(env, result, base + 8, entry.fingerprint);
+            set_string(env, result, base + 9, entry.work_key);
+        }
+    });
+    return result;
+}
+
+// --- Play stats ------------------------------------------------------------
+
+/// Fields per row in the array returned by nativeStatsHistory().
+constexpr jsize kHistoryStride = 11;
+
+/// Fields per entry in the array passed to nativeQueueSave(): path, track_id,
+/// origin.
+constexpr jsize kQueueSaveStride = 3;
+
+/// Replaces the saved queue.
+///
+/// The caller already knows every field: `track_id` and the path come from the
+/// media items it is playing, so nothing here reads a tag or touches a file.
+/// That is the whole point of the flat array -- a queue of a thousand entries
+/// saves without a single `open()`.
+///
+/// Entries with an empty path are skipped rather than written: a `content://`
+/// URI the user picked through SAF has no filesystem path, and a queue row
+/// pointing at "" would load back as a permanently unplayable "unknown file".
+///
+/// `current_index` is an index into the *caller's* array, not into what survives
+/// the skip above; -1 means nothing is playing.  The uid is minted here rather
+/// than by the caller because it only has to be unique within one queue and the
+/// store rewrites the whole table on every save -- an identity the Kotlin side
+/// made up would be a second rule for the same thing.
+///
+/// Empty string on success, the error otherwise.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeQueueSave(JNIEnv* env, jclass, jlong handle,
+                                                         jobjectArray rows, jint current_index)
+{
+    jstring result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+
+        const jsize count = rows == nullptr ? 0 : env->GetArrayLength(rows) / kQueueSaveStride;
+        std::vector<QueueEntry> entries;
+        entries.reserve(static_cast<std::size_t>(count));
+        // The cursor is given as an index into the caller's array, but rows with
+        // no path are dropped below, so it has to be translated while walking
+        // rather than applied afterwards -- otherwise one SAF entry before the
+        // current one would move the cursor onto the wrong song.
+        jint mapped_current = -1;
+        for (jsize i = 0; i < count; ++i) {
+            const jsize base = i * kQueueSaveStride;
+            auto field = [&](jsize offset) {
+                auto text = static_cast<jstring>(env->GetObjectArrayElement(rows, base + offset));
+                std::string value = to_utf8(env, text);
+                env->DeleteLocalRef(text);
+                return value;
+            };
+            QueueEntry entry;
+            entry.path = field(0);
+            const std::string track_id = field(1);
+            const std::string origin = field(2);
+            if (entry.path.empty()) continue;
+            if (!track_id.empty()) {
+                try {
+                    entry.track_id = std::stoll(track_id);
+                } catch (...) {
+                    entry.track_id = 0;
+                }
+            }
+            QueueOrigin parsed = QueueOrigin::User;
+            (void)parse_origin(origin, parsed);
+            entry.origin = parsed;
+            if (i == current_index) mapped_current = static_cast<jint>(entries.size());
+            entries.push_back(std::move(entry));
+        }
+
+        // Mint the uids and resolve the cursor.  PlayQueue already owns both
+        // rules (a blank uid gets a fresh one; the cursor is a position in the
+        // list), so they are borrowed instead of restated here.
+        PlayQueue queue;
+        queue.set_entries(std::move(entries));
+        std::string current_uid;
+        if (mapped_current >= 0 && static_cast<std::size_t>(mapped_current) < queue.size()) {
+            current_uid = queue.entry_at(static_cast<std::size_t>(mapped_current)).uid;
+        }
+
+        const Status status = library->queue.save(queue.entries(), current_uid);
+        result = to_jstring(env, status.ok() ? std::string_view{} : status.message());
+    });
+    return result;
+}
+
+/// Fields per row in the array returned by nativeStatsTop().
+constexpr jsize kTopStride = 5;
+
+/// Totals, three longs: played_ms, play_count, song_count.
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeStatsTotals(JNIEnv* env, jclass, jlong handle)
+{
+    jlongArray result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        PlayTotals totals;
+        const Status status = library->stats.totals(totals);
+        if (!status) {
+            throw_illegal_state(env, status.message());
+            return;
+        }
+        const jlong values[3] = {static_cast<jlong>(totals.played_ms),
+                                 static_cast<jlong>(totals.play_count),
+                                 static_cast<jlong>(totals.song_count)};
+        result = new_long_array(env, values, 3);
+    });
+    return result;
+}
+
+/// The most played tracks, stride 5:
+///   stats_key, title, artist, play_count, last_played_at_ms.
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeStatsTop(JNIEnv* env, jclass, jlong handle,
+                                                        jint limit)
+{
+    jobjectArray result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        std::vector<PlayTopEntry> rows;
+        const Status status = library->stats.top_played(limit, rows);
+        if (!status) {
+            throw_illegal_state(env, status.message());
+            return;
+        }
+        const jsize count = static_cast<jsize>(rows.size());
+        result = new_string_array(env, count * kTopStride);
+        if (result == nullptr) return;
+        for (jsize i = 0; i < count; ++i) {
+            const PlayTopEntry& entry = rows[static_cast<std::size_t>(i)];
+            const jsize base = i * kTopStride;
+            set_string(env, result, base, entry.stats_key);
+            set_string(env, result, base + 1, entry.title);
+            set_string(env, result, base + 2, entry.artist);
+            set_string(env, result, base + 3, std::to_string(entry.play_count));
+            set_string(env, result, base + 4, std::to_string(entry.last_played_at_ms));
+        }
+    });
+    return result;
+}
+
+/// One page of the play history, newest first, stride 11:
+///   uid, track_fingerprint, work_key, played_at_ms, played_ms, duration_ms,
+///   end_reason, title, artist, source, counted (0/1).
+///
+/// The page size is the caller's; the total is fetched separately by
+/// nativeStatsHistoryCount() so that scrolling does not have to count rows it
+/// already knows about.
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeStatsHistory(JNIEnv* env, jclass, jlong handle,
+                                                            jint offset, jint limit)
+{
+    jobjectArray result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        std::vector<PlayHistoryRow> rows;
+        int total = 0;
+        const Status status = library->stats.load_history(offset, limit, rows, total);
+        if (!status) {
+            throw_illegal_state(env, status.message());
+            return;
+        }
+        const jsize count = static_cast<jsize>(rows.size());
+        result = new_string_array(env, count * kHistoryStride);
+        if (result == nullptr) return;
+        for (jsize i = 0; i < count; ++i) {
+            const PlayHistoryRow& row = rows[static_cast<std::size_t>(i)];
+            const jsize base = i * kHistoryStride;
+            set_string(env, result, base, row.uid);
+            set_string(env, result, base + 1, row.track_fingerprint);
+            set_string(env, result, base + 2, row.work_key);
+            set_string(env, result, base + 3, std::to_string(row.played_at_ms));
+            set_string(env, result, base + 4, std::to_string(row.played_ms));
+            set_string(env, result, base + 5, std::to_string(row.duration_ms));
+            set_string(env, result, base + 6, to_string(row.end_reason));
+            set_string(env, result, base + 7, row.title);
+            set_string(env, result, base + 8, row.artist);
+            set_string(env, result, base + 9, row.source);
+            set_string(env, result, base + 10, row.counted ? "1" : "0");
+        }
+    });
+    return result;
+}
+
+/// Number of rows in the play history.
+extern "C" JNIEXPORT jint JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeStatsHistoryCount(JNIEnv* env, jclass, jlong handle)
+{
+    jint result = 0;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        std::int64_t count = 0;
+        const Status status = library->stats.history_count(count);
+        if (!status) {
+            throw_illegal_state(env, status.message());
+            return;
+        }
+        result = static_cast<jint>(count);
+    });
+    return result;
+}
+
+/// Records one finished play.  Empty string on success, otherwise the error.
+///
+/// [end_reason] is mp3::PlayEndReason: 0 completed, 1 skipped, 2 stopped,
+/// 3 error.  The threshold is a percentage of the track, and the store decides
+/// whether the play counts towards the totals -- the caller passes how long it
+/// actually played and does not get to decide what "played" means.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeStatsRecord(
+    JNIEnv* env, jclass, jlong handle, jstring fingerprint, jstring work_key, jstring title,
+    jstring artist, jstring source, jlong played_at_ms, jlong played_ms, jlong duration_ms,
+    jint end_reason, jint threshold_percent)
+{
+    jstring result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        PlayRecord record;
+        record.track_fingerprint = to_utf8(env, fingerprint);
+        record.work_key = to_utf8(env, work_key);
+        record.title = to_utf8(env, title);
+        record.artist = to_utf8(env, artist);
+        record.source = to_utf8(env, source);
+        record.played_at_ms = static_cast<std::int64_t>(played_at_ms);
+        record.played_ms = static_cast<std::int64_t>(played_ms);
+        record.duration_ms = static_cast<std::int64_t>(duration_ms);
+        record.end_reason = static_cast<PlayEndReason>(end_reason);
+        RecordResult counted;
+        const Status status = library->stats.record_play(record, threshold_percent, counted);
+        result = to_jstring(env, status.ok() ? std::string_view{} : status.message());
+    });
+    return result;
+}
+
+/// Opens a handle with only the settings and play-stats stores.
+///
+/// This exists for the playback service, which writes play records but never
+/// scans or browses.  Opening the full library handle there would mean the
+/// player and the library screen each held their own SQLite connection to the
+/// same file on two different threads for no reason -- and, worse, that the
+/// service would pay for seven `open()` calls at startup to use two of them.
+///
+/// The returned handle is a [LibraryHandle] with the other stores left closed,
+/// so `nativeStatsRecord()` and friends work on it unchanged, and
+/// `nativeLibraryClose()` releases it.  Reusing the type rather than defining a
+/// second one keeps the record path single-implementation: there is one place
+/// that builds a `PlayRecord`, not two that can disagree.
+///
+/// Settings before stats, same as the library handle: the device id that
+/// `record_play()` requires is minted by `SettingsStore::open()`.
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeStatsOpen(JNIEnv* env, jclass, jstring db_path)
+{
+    jlong handle = 0;
+    guarded(env, [&] {
+        const std::string path = to_utf8(env, db_path);
+        if (path.empty()) {
+            throw_illegal_argument(env, "play stats database path is empty");
+            return;
+        }
+
+        auto library = std::make_unique<LibraryHandle>();
+        library->db_path = path;
+
+        Status status = library->settings.open(path);
+        if (!status) {
+            throw_illegal_state(env, "cannot open settings: " + status.message());
+            return;
+        }
+        status = library->stats.open(path);
+        if (!status) {
+            throw_illegal_state(env, "cannot open play stats: " + status.message());
+            return;
+        }
+        // The queue lives here too, because the service is what owns it: the
+        // screen that built a queue can be destroyed at any moment, and the
+        // queue has to survive that.  Opening it costs two connections (the
+        // store, plus the library store it reads tags through) rather than the
+        // seven a full handle needs.
+        status = library->queue.open(path);
+        if (!status) {
+            throw_illegal_state(env, "cannot open play queue: " + status.message());
+            return;
+        }
+
+        handle = static_cast<jlong>(reinterpret_cast<std::intptr_t>(library.release()));
+    });
+    return handle;
+}
+
+/// Releases a handle from nativeStatsOpen().  Same contract as
+/// nativeLibraryClose(), and deliberately the same code path: the handle is a
+/// LibraryHandle either way, and a second teardown would be a second thing to
+/// keep in step.
+extern "C" JNIEXPORT void JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeStatsClose(JNIEnv* env, jclass, jlong handle)
+{
+    Java_com_musicplayer3_audio_NativeBridge_nativeLibraryClose(env, nullptr, handle);
+}
+
+/// Share of a track that has to play for it to count towards the totals.
+///
+/// Read from the same setting the desktop reads (`library.play_count_threshold`)
+/// so that a song counts the same on both ends.  Returned rather than assumed on
+/// the Kotlin side because the setting is per library, not per build.
+extern "C" JNIEXPORT jint JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeStatsThreshold(JNIEnv* env, jclass, jlong handle)
+{
+    jint result = 50;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        std::int64_t stored = 50;
+        const Status status = library->settings.get_int("library.play_count_threshold", 50, stored);
+        if (status.ok() && stored >= 0 && stored <= 100) {
+            result = static_cast<jint>(stored);
+        }
+    });
+    return result;
+}
+
+/// Deletes one history entry.  Empty string on success.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeStatsDeleteHistory(JNIEnv* env, jclass, jlong handle,
+                                                                  jstring uid)
+{
+    jstring result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        const Status status = library->stats.delete_history_entry(to_utf8(env, uid));
+        result = to_jstring(env, status.ok() ? std::string_view{} : status.message());
+    });
+    return result;
+}
+
+/// Looks up tracks by fingerprint, in the order the fingerprints were given.
+///
+/// Play history stores fingerprints rather than track ids: a file that is moved
+/// and rescanned keeps its identity, and a file the library no longer has keeps
+/// its history row.  Turning a page of history into rows the user can tap
+/// therefore needs a lookup by fingerprint, and doing it one call per row would
+/// be one SQLite round trip per row on the library thread.
+///
+/// Missing fingerprints are skipped rather than reported: history legitimately
+/// outlives the library (the file was deleted, or its folder was unchecked), and
+/// a history page with holes in it is the honest rendering of that.
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_musicplayer3_audio_NativeBridge_nativeLibraryTracksByFingerprint(
+    JNIEnv* env, jclass, jlong handle, jobjectArray fingerprints) {
+    jobjectArray result = nullptr;
+    guarded(env, [&] {
+        LibraryHandle* library = from_library_handle(handle);
+        if (library == nullptr) {
+            throw_illegal_state(env, "library handle is closed");
+            return;
+        }
+        const jsize requested = fingerprints == nullptr ? 0 : env->GetArrayLength(fingerprints);
+        std::vector<TrackInfo> rows;
+        rows.reserve(static_cast<std::size_t>(requested));
+        for (jsize i = 0; i < requested; ++i) {
+            auto element = static_cast<jstring>(env->GetObjectArrayElement(fingerprints, i));
+            const std::string key = to_utf8(env, element);
+            env->DeleteLocalRef(element);
+            if (key.empty()) continue;
+            std::int64_t track_id = 0;
+            const Status found = library->store.find_track_by_fingerprint(key, track_id);
+            if (!found || track_id == 0) continue;
+            TrackInfo track;
+            const Status loaded = library->store.load_track(track_id, track);
+            if (!loaded) continue;
+            rows.push_back(std::move(track));
+        }
+
+        const jsize count = static_cast<jsize>(rows.size());
+        result = new_string_array(env, count * kTrackStride);
+        if (result == nullptr) return;
+        for (jsize i = 0; i < count; ++i) {
+            const TrackInfo& track = rows[static_cast<std::size_t>(i)];
+            const jsize base = i * kTrackStride;
+            set_string(env, result, base, std::to_string(track.id));
+            set_string(env, result, base + 1, track.title);
+            set_string(env, result, base + 2, track.artist);
+            set_string(env, result, base + 3, track.album);
+            set_string(env, result, base + 4, std::to_string(track.duration_ms));
+            set_string(env, result, base + 5, std::to_string(track.track_no));
+            set_string(env, result, base + 6, std::to_string(track.disc_no));
+            set_string(env, result, base + 7, std::to_string(track.year));
+            set_string(env, result, base + 8, track.genre);
+            set_string(env, result, base + 9, track.codec);
+            set_string(env, result, base + 10, std::to_string(track.bitrate));
+            set_string(env, result, base + 11, std::to_string(track.sample_rate));
+            set_string(env, result, base + 12, std::to_string(track.channels));
+            set_string(env, result, base + 13, std::to_string(track.rating));
+            set_string(env, result, base + 14, track.has_local_file ? "1" : "0");
+            set_string(env, result, base + 15, track.path);
+            set_string(env, result, base + 16, track.fingerprint);
+            set_string(env, result, base + 17, track.work_key);
+        }
     });
     return result;
 }

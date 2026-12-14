@@ -53,7 +53,7 @@ constexpr char kQueueDatabaseName[] = "playlists.db";
 // matter to a total measured in hours.
 constexpr std::int64_t kMinPlayedMsForHistory = 1000;
 
-// Percent of a track that counts as "listened to it" (docs/DATA_MODEL.md 2.10).
+// Percent of a track that counts as "listened to it" (docs/DataModel.md 2.10).
 // Frozen into each record at write time, so this default only affects new plays.
 constexpr std::int64_t kDefaultPlayCountThreshold = 50;
 constexpr char kKeyPlayCountThreshold[] = "library.play_count_threshold";
@@ -61,7 +61,7 @@ constexpr char kKeyPlayCountThreshold[] = "library.play_count_threshold";
 /// Build a queue entry for `path`, taking its identity and tags from the library.
 ///
 /// The tags are not read here: the media library is the only place they live
-/// (docs/DATA_MODEL.md 2.7.1), so an entry is created by asking the library to
+/// (docs/DataModel.md 2.7.1), so an entry is created by asking the library to
 /// register the file and then reading the row back.  That also means the entry
 /// carries `track_id`, which is what lets the list join to the library instead of
 /// caching a second copy of every title.

@@ -21,6 +21,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * The C++ engine, dressed as a Media3 [Player].
@@ -97,11 +99,45 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
     /** True while a prepare for the current item is in flight. */
     private var preparing = false
 
+    /**
+     * Which engine request is the newest one.
+     *
+     * Opening a file takes tens of milliseconds, and the user can press "next"
+     * again in the middle of it.  An open already under way cannot be cancelled,
+     * so every request takes a ticket instead and a request that is no longer the
+     * newest throws its result away.  Without this the abandoned open finishes
+     * later and leaves the engine playing the *previous* item while the reported
+     * state already points at the new one -- one song audible, another on screen.
+     */
+    private var engineTicket = 0
+
+    /**
+     * Serialises the requests that change which file the engine holds.
+     *
+     * The engine is confined to one thread, so two overlapping requests would
+     * interleave their close/open pairs, and which file ended up loaded would
+     * depend on scheduling.  Holding this across a whole open makes "close, open,
+     * become ready" atomic with respect to the next request.
+     */
+    private val engineMutex = Mutex()
+
     private var ticker: Job? = null
     private var lastEnginePlaying = false
     private var released = false
 
+    /**
+     * Writes the play history.
+     *
+     * Owned here rather than by a screen because history is about what was
+     * heard, not about what was on screen: playback continues with the display
+     * off, and the service is what keeps running then.
+     */
+    private val recorder = PlayRecorder(context)
+
     init {
+        // A failed stats handle is not fatal -- playback works without history --
+        // so the message is only kept for the log.
+        scope.launch { recorder.open() }
         startTicker()
     }
 
@@ -121,7 +157,22 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
             .setVolume(volume)
             .setRepeatMode(repeatMode)
             .setShuffleModeEnabled(shuffleModeEnabled)
-            .setIsLoading(preparing)
+            // Media3 refuses "loading" in IDLE and ENDED: there is nothing to
+            // load, so the flag is a contradiction there, and State.build()
+            // throws rather than dropping it.
+            //
+            // `preparing` can still be true at that moment and that is the whole
+            // reason for the guard.  Moving to another item -- "next", "previous",
+            // a track ending -- sets the state to IDLE and calls invalidateState()
+            // *before* handlePrepare() starts, and the prepare for the item we
+            // are leaving may still be in flight.  Reporting its flag unchanged
+            // made a burst of "next" presses crash the app with
+            // "isLoading only allowed when not in STATE_IDLE or STATE_ENDED".
+            .setIsLoading(
+                preparing &&
+                    playbackState != Player.STATE_IDLE &&
+                    playbackState != Player.STATE_ENDED,
+            )
 
         playerError?.let { builder.setPlayerError(it) }
         return builder.build()
@@ -129,24 +180,15 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
 
     override fun handlePrepare(): ListenableFuture<*> {
         if (items.isEmpty()) return Futures.immediateVoidFuture()
-        if (playbackState == Player.STATE_READY || preparing) return Futures.immediateVoidFuture()
-
-        preparing = true
-        playerError = null
-        playbackState = Player.STATE_BUFFERING
-        invalidateState()
-
-        scope.launch {
-            openCurrentItem()
-            preparing = false
-            invalidateState()
-            // playWhenReady may have been set while we were opening the file;
-            // honour it now that there is something to play.
-            if (playWhenReady && playbackState == Player.STATE_READY) {
-                player.play()
-                lastEnginePlaying = true
-            }
+        // Nothing to do when the current item is already open and nothing is in
+        // flight.  A prepare *is* re-issued while one is running, though: the
+        // caller may have moved to another item in the meantime (a "next" press
+        // during an open), and swallowing that request left the engine on the old
+        // song while the interface showed the new one.
+        if (playbackState == Player.STATE_READY && !preparing) {
+            return Futures.immediateVoidFuture()
         }
+        beginOpen()
         return Futures.immediateVoidFuture()
     }
 
@@ -164,10 +206,12 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
             anchorPositionMs = 0L
             anchorRealtimeMs = SystemClock.elapsedRealtime()
             scope.launch {
-                player.seekTo(0.0)
-                player.play()
-                lastEnginePlaying = true
-                invalidateState()
+                engineMutex.withLock {
+                    player.seekTo(0.0)
+                    player.play()
+                    lastEnginePlaying = true
+                    invalidateState()
+                }
             }
             return Futures.immediateVoidFuture()
         }
@@ -183,18 +227,20 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
 
         if (playbackState == Player.STATE_READY) {
             scope.launch {
-                if (playWhenReady) {
-                    player.play()
-                    lastEnginePlaying = true
-                } else {
-                    player.pause()
-                    lastEnginePlaying = false
+                engineMutex.withLock {
+                    if (playWhenReady) {
+                        player.play()
+                        lastEnginePlaying = true
+                    } else {
+                        player.pause()
+                        lastEnginePlaying = false
+                    }
+                    // Re-anchor so the reported position stops advancing the
+                    // moment playback is paused, rather than at the next tick.
+                    anchorPositionMs = (player.positionSeconds() * 1000.0).toLong()
+                    anchorRealtimeMs = SystemClock.elapsedRealtime()
+                    invalidateState()
                 }
-                // Re-anchor so the reported position stops advancing the moment
-                // playback is paused, rather than at the next tick.
-                anchorPositionMs = (player.positionSeconds() * 1000.0).toLong()
-                anchorRealtimeMs = SystemClock.elapsedRealtime()
-                invalidateState()
             }
         } else {
             invalidateState()
@@ -205,10 +251,15 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
     override fun handleStop(): ListenableFuture<*> {
         playWhenReady = false
         playbackState = Player.STATE_IDLE
+        // Stopping is the user saying "not now"; a track abandoned halfway is a
+        // stop, not a skip, and the recorder writes it as such.
+        recorder.finish(PlayEndReason.STOPPED)
         scope.launch {
-            player.pause()
-            lastEnginePlaying = false
-            invalidateState()
+            engineMutex.withLock {
+                player.pause()
+                lastEnginePlaying = false
+                invalidateState()
+            }
         }
         return Futures.immediateVoidFuture()
     }
@@ -216,6 +267,15 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
     override fun handleRelease(): ListenableFuture<*> {
         released = true
         ticker?.cancel()
+        // Cancel every request still queued behind the mutex: they would open a
+        // file on a player that is about to be freed.  Bumping the ticket is what
+        // marks them stale, since a coroutine already parked on the lock cannot be
+        // told to stop any other way.
+        ++engineTicket
+        // One last write before the handle goes: a track that was playing when
+        // the service died still counts as listened-to.
+        recorder.finish(PlayEndReason.STOPPED)
+        recorder.close()
         scope.launch {
             player.close()
             invalidateState()
@@ -228,6 +288,9 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
         startIndex: Int,
         startPositionMs: Long,
     ): ListenableFuture<*> {
+        // Replacing the queue abandons whatever was playing; record it before
+        // the index moves on, or its time lands on the next song.
+        recorder.finish(PlayEndReason.SKIPPED)
         items = mediaItems
         itemDurationsMs = List(mediaItems.size) { C.TIME_UNSET }
         currentIndex = startIndex.coerceIn(0, maxOf(0, mediaItems.size - 1))
@@ -235,13 +298,11 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
         playerError = null
         anchorPositionMs = if (startPositionMs > 0) startPositionMs else 0L
         anchorRealtimeMs = SystemClock.elapsedRealtime()
-        scope.launch {
-            // A new item means the old file goes; the engine cannot open the
-            // next one while the previous one is still holding the output.
-            player.closeFile()
-            lastEnginePlaying = false
-            invalidateState()
-        }
+        // The queue screen reads the saved copy, not this in-memory list, so a new
+        // queue is written as soon as it arrives -- otherwise the screen would show
+        // the previous queue until the next track change.
+        recorder.saveQueue(items, currentIndex)
+        closeEngine()
         return Futures.immediateVoidFuture()
     }
 
@@ -273,6 +334,9 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
             playbackState = Player.STATE_IDLE
             anchorPositionMs = target
             anchorRealtimeMs = SystemClock.elapsedRealtime()
+            // Moving the cursor moves the "now playing" mark on the queue screen,
+            // so the saved copy is refreshed here too.
+            recorder.saveQueue(items, currentIndex)
             invalidateState()
             handlePrepare()
             return Futures.immediateVoidFuture()
@@ -280,9 +344,12 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
         anchorPositionMs = target
         anchorRealtimeMs = SystemClock.elapsedRealtime()
         invalidateState()
-        scope.launch {
-            player.seekTo(target / 1000.0)
-        }
+        // Queued behind any open in flight, but not allowed to cancel one: a seek
+        // is not a request for a different file, so it must wait its turn rather
+        // than supersede.  Without the queue, a seek issued just before a track
+        // change lands on whichever file the open had reached by then and jumps
+        // the new track to a position the user aimed at on the old one.
+        scope.launch { engineMutex.withLock { player.seekTo(target / 1000.0) } }
         return Futures.immediateVoidFuture()
     }
 
@@ -306,6 +373,81 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
     }
 
     // --- internals ---------------------------------------------------------
+
+    /**
+     * Runs [block] as the newest engine request, dropping it if a newer one has
+     * arrived by the time it gets to run.
+     *
+     * Every request that opens or closes a file goes through here: the ticket
+     * decides who owns the engine, the mutex keeps their close/open pairs from
+     * interleaving.  A dropped request must leave no trace in the reported state
+     * -- the request that superseded it is the one whose state is on screen.
+     */
+    private fun runEngineOperation(block: suspend () -> Unit) {
+        val ticket = ++engineTicket
+        scope.launch {
+            engineMutex.withLock {
+                // Superseded while waiting for the lock: the newer request opens
+                // whatever this one would have opened, so this one has nothing
+                // left to do.
+                if (ticket != engineTicket) return@withLock
+                block()
+            }
+        }
+    }
+
+    /**
+     * Closes the file the engine holds, as the newest request.
+     *
+     * Used when the queue itself is replaced: the old item is gone, so the file
+     * goes too, and any open still in flight for it is abandoned.
+     */
+    private fun closeEngine() {
+        // The prepare this replaces may have been the one that set `preparing`,
+        // and it will now never run its own cleanup; clearing the flag here is
+        // what keeps the state from staying "loading" for a queue that is idle.
+        preparing = false
+        runEngineOperation {
+            player.closeFile()
+            lastEnginePlaying = false
+            invalidateState()
+        }
+    }
+
+    /**
+     * Marks the current item as loading and opens it, as the newest request.
+     *
+     * The engine cannot open the next file while the previous one holds the
+     * output, so the close belongs inside the same serialised operation -- not in
+     * a separate coroutine that might run after the open it was meant to precede.
+     */
+    private fun beginOpen() {
+        preparing = true
+        playerError = null
+        playbackState = Player.STATE_BUFFERING
+        invalidateState()
+        runEngineOperation {
+            // A request superseded before it got the lock never runs at all, so
+            // the close here is only ever paid once per file change: by the
+            // request that actually owns the engine.
+            player.closeFile()
+            lastEnginePlaying = false
+            openCurrentItem()
+            // playWhenReady may have been set while we were opening the file;
+            // honour it now that there is something to play.
+            if (playWhenReady && playbackState == Player.STATE_READY) {
+                player.play()
+                lastEnginePlaying = true
+            }
+            // Cleared only now, after the play() call has returned.  Leaving it
+            // set across that call is what stops the ticker from seeing "ready but
+            // not yet playing" for a frame and reporting it as the engine having
+            // stopped on its own -- which flipped playWhenReady off, so a burst of
+            // "next" presses ended with the new track selected and paused.
+            preparing = false
+            invalidateState()
+        }
+    }
 
     /**
      * The index a "next" or "previous" command should land on, or null when
@@ -350,11 +492,10 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
         anchorRealtimeMs = SystemClock.elapsedRealtime()
         playWhenReady = true
         invalidateState()
-        scope.launch {
-            player.closeFile()
-            lastEnginePlaying = false
-            handlePrepare()
-        }
+        // The cursor is part of what the queue screen shows ("which one is
+        // playing"), and this path is not a seek: nothing else would write it.
+        recorder.saveQueue(items, currentIndex)
+        beginOpen()
     }
 
     private suspend fun openCurrentItem() {
@@ -420,6 +561,30 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
         anchorPositionMs = 0L
         anchorRealtimeMs = SystemClock.elapsedRealtime()
         playbackState = Player.STATE_READY
+        startRecording()
+    }
+
+    /**
+     * Opens a play-history session for the item that just opened.
+     *
+     * The identity comes from the item's extras: the library put the fingerprint
+     * there when it built the queue, and by the time the track ends the screen
+     * that listed it may be gone.  A track without one is a file the user picked
+     * through SAF -- there is no library row to attach a history entry to, so
+     * nothing is recorded.
+     */
+    private fun startRecording() {
+        val item = items.getOrNull(currentIndex) ?: return
+        val extras = item.mediaMetadata.extras
+        val fingerprint = extras?.getString(EXTRA_FINGERPRINT).orEmpty()
+        if (fingerprint.isBlank()) return
+        recorder.start(
+            trackFingerprint = fingerprint,
+            trackWorkKey = extras?.getString(EXTRA_WORK_KEY).orEmpty(),
+            trackTitle = item.mediaMetadata.title?.toString().orEmpty(),
+            trackArtist = item.mediaMetadata.artist?.toString().orEmpty(),
+            trackDurationMs = itemDurationsMs.getOrElse(currentIndex) { C.TIME_UNSET },
+        )
     }
 
     private fun fail(message: String) {
@@ -478,11 +643,17 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
         player.poll()
         if (playbackState != Player.STATE_READY) {
             // Still poll (the engine needs it), but there is no position or end
-            // of track to report for an item that is not open.
+            // of track to report for an item that is not open.  The recorder's
+            // clock is advanced without banking time, otherwise a long buffering
+            // gap would be counted as listening when the track finally starts.
+            recorder.tick(playing = false)
             return
         }
 
         val playing = player.isPlaying()
+        // Bank listening time before anything else: the session is what the
+        // history row is built from, and every branch below may end it.
+        recorder.tick(playing)
         val positionMs = (player.positionSeconds() * 1000.0).toLong()
         val durationMs = (player.durationSeconds() * 1000.0).toLong()
         if (durationMs > 0) {
@@ -508,14 +679,27 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
                 // nowhere to go.  Repeat-one restarts this item; otherwise the
                 // queue decides, which is what makes the desktop's "play an album
                 // and walk away" behaviour work here too.
+                // A track that reached its end is a completed play, and it is
+                // written before anything moves on: a song that finished must
+                // never be recorded as a skip just because a queue had a
+                // successor.  The desktop does the same
+                // (`finishPlaySession(Completed)` before switching items).
+                recorder.finish(PlayEndReason.COMPLETED)
                 if (repeatMode == Player.REPEAT_MODE_ONE) {
                     anchorPositionMs = 0L
                     anchorRealtimeMs = SystemClock.elapsedRealtime()
+                    // Same queue as a seek: restarting the current item must not
+                    // run while an open is halfway through replacing the file.
                     scope.launch {
-                        player.seekTo(0.0)
-                        player.play()
-                        lastEnginePlaying = true
-                        invalidateState()
+                        engineMutex.withLock {
+                            player.seekTo(0.0)
+                            player.play()
+                            lastEnginePlaying = true
+                            // Repeating is a new listen, not a continuation of
+                            // the one just recorded.
+                            startRecording()
+                            invalidateState()
+                        }
                     }
                     return
                 }
@@ -533,10 +717,16 @@ class CorePlayer(context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
         }
         lastEnginePlaying = playing
 
-        if (playWhenReady != playing) {
+        if (playWhenReady != playing && !preparing) {
             // The engine stopped on its own without the user asking (a decode
             // error, a device that went away).  Report it rather than claiming
             // to be playing.
+            //
+            // Not while a prepare is finishing: opening sets STATE_READY a moment
+            // before the play() that follows it returns, and a tick landing in
+            // that window would see "wants to play, not playing yet" and conclude
+            // the engine had died -- switching playWhenReady off, so the track
+            // that had just been opened sat there paused.
             playWhenReady = playing
             invalidateState()
         }

@@ -87,7 +87,7 @@ bool is_unicode_space(std::int32_t cp) noexcept
     }
 }
 
-/// Punctuation removed from a work key (docs/DATA_MODEL.md 4.6).
+/// Punctuation removed from a work key (docs/DataModel.md 4.6).
 ///
 /// Both the ASCII and the full-width forms are listed even though NFKC already
 /// folds most of the latter, because the list is also the specification: adding

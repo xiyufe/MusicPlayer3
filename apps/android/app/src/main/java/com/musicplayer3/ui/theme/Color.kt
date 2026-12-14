@@ -9,7 +9,7 @@ import androidx.compose.ui.graphics.Color
  * Colour tokens for the Android front end.
  *
  * The counterpart of `apps/windows/qml/Theme.qml`: both files translate one
- * shared spec (docs/ARCHITECTURE.md 9), so the two front ends show the same app
+ * shared spec (docs/Architecture.md 9), so the two front ends show the same app
  * rather than two apps that happen to play the same files.  The names are
  * deliberately the same as the QML ones -- `colorTextTertiary` here,
  * `Theme.colorTextTertiary` there -- so a change to one is obviously missing

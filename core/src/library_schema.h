@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 xiyufe
 //
-// The library half of docs/DATA_MODEL.md (sections 2.2-2.6), as one SQL text.
+// The library half of docs/DataModel.md (sections 2.2-2.6), as one SQL text.
 //
 // It lives in a header rather than inside library.cpp because all three stores
 // (library, playlists, queue) share one database file, and two of them need the
@@ -14,7 +14,7 @@
 // step: v0.2 had no library at all, so there is nothing older to upgrade.
 //
 // Deliberate omission: no `updated_at` / `updated_by` / `deleted_at` columns.
-// The library does not sync (docs/DATA_MODEL.md 8), so they would be written and
+// The library does not sync (docs/DataModel.md 8), so they would be written and
 // never read.
 
 #ifndef MP3_LIBRARY_SCHEMA_H_
@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     has_local_file    INTEGER NOT NULL DEFAULT 0,
     added_at          INTEGER NOT NULL,
     -- Pinyin reading of `title`, NUL-separated one syllable per character, or
-    -- NULL when the title has no Han characters (docs/DATA_MODEL.md 3.2: text
+    -- NULL when the title has no Han characters (docs/DataModel.md 3.2: text
     -- columns sort by pinyin, and a title is a text column).  Filled at insert
     -- time; a database from before this column existed is backfilled once in
     -- LibraryStore::open().
@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS tracks_search (
     album_norm  TEXT NOT NULL
 );
 
--- Star ratings (docs/DATA_MODEL.md 2.14).  Keyed by fingerprint rather than
+-- Star ratings (docs/DataModel.md 2.14).  Keyed by fingerprint rather than
 -- track id so a file that is re-registered (moved, re-tagged, its `tracks` row
 -- rebuilt) keeps its rating.  `rating` is 0-5 with 0 meaning "explicitly
 -- cleared": a row exists only once the user has rated, so absence and a zero
@@ -141,14 +141,14 @@ CREATE TABLE IF NOT EXISTS track_ratings (
 CREATE INDEX IF NOT EXISTS idx_ratings_sync ON track_ratings(updated_at);
 
 -- Key/value metadata: schema version and this machine's device id
--- (docs/DATA_MODEL.md 2.1).  `device_id` is written by SettingsStore the first
+-- (docs/DataModel.md 2.1).  `device_id` is written by SettingsStore the first
 -- time it opens the file and never changes afterwards.
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 
--- Settings (docs/DATA_MODEL.md 2.8).  `value` is a JSON scalar; `scope` decides
+-- Settings (docs/DataModel.md 2.8).  `value` is a JSON scalar; `scope` decides
 -- whether a setting may be pushed to another device once sync exists.
 --
 -- `updated_by` holds this machine's `meta.device_id` because it is NOT NULL and
@@ -164,13 +164,13 @@ CREATE TABLE IF NOT EXISTS settings (
     deleted_at INTEGER
 );
 
--- Explicitly set music folders (docs/DATA_MODEL.md 2.8.1.1).  Only nodes the
+-- Explicitly set music folders (docs/DataModel.md 2.8.1.1).  Only nodes the
 -- user touched have a row; a directory's effective state is the nearest
 -- explicit ancestor's `checked`, so the table stays proportional to user
 -- actions rather than to tree size.
 --
 -- The primary key is case-sensitive, so LibraryFolderStore does its own
--- case-insensitive lookup before writing (docs/DATA_MODEL.md 2.8.1.1: Windows
+-- case-insensitive lookup before writing (docs/DataModel.md 2.8.1.1: Windows
 -- paths compare case-insensitively).  Two nodes differing only in case cannot
 -- both be inserted because every write goes through that lookup.
 CREATE TABLE IF NOT EXISTS library_folders (
@@ -179,7 +179,7 @@ CREATE TABLE IF NOT EXISTS library_folders (
     added_at INTEGER NOT NULL
 );
 
--- Playback history (docs/DATA_MODEL.md 2.10).  Detail rows, one per play.
+-- Playback history (docs/DataModel.md 2.10).  Detail rows, one per play.
 --
 -- `track_fingerprint` rather than a track id: the library is not synced, so two
 -- devices have no shared track identity, but the fingerprint is a *function* of
@@ -216,7 +216,7 @@ CREATE INDEX IF NOT EXISTS idx_history_track ON play_history(track_fingerprint, 
 CREATE INDEX IF NOT EXISTS idx_history_work  ON play_history(work_key, played_at DESC) WHERE work_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_history_sync  ON play_history(updated_at);
 
--- Playback totals (docs/DATA_MODEL.md 2.15).  One row per (work, device), never
+-- Playback totals (docs/DataModel.md 2.15).  One row per (work, device), never
 -- a single shared counter: last-write-wins over one counter loses the other
 -- device's listens (5 on the PC + 3 on the phone would sync to 3, not 8).
 -- Keeping a row per device makes merging a plain union with no conflict rules.
@@ -239,7 +239,7 @@ CREATE TABLE IF NOT EXISTS play_stats (
     PRIMARY KEY (stats_key, device_id)
 );
 
--- Entries the user removed from the totals by hand (docs/DATA_MODEL.md 2.15).
+-- Entries the user removed from the totals by hand (docs/DataModel.md 2.15).
 --
 -- Deleting the `play_stats` row is not enough: this machine only owns its own
 -- row, so the other device's listens would come back on the next sync.  The

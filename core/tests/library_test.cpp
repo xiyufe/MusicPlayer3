@@ -16,6 +16,7 @@
 //     the work and not just the path;
 //   * a UTF-8 path works, because every real library on this platform has one.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include "mp3/library.h"
+#include "mp3/library_folders.h"
 #include "test_file.h"
 #include "test_wav.h"
 
@@ -928,7 +930,7 @@ void test_ratings()
         check_int("an unrated track reports zero", rows[4].rating, 0);
     }
 
-    // Clearing is a value, not a deletion (docs/DATA_MODEL.md 2.14), and the
+    // Clearing is a value, not a deletion (docs/DataModel.md 2.14), and the
     // row has to survive as a zero rather than vanish or error.
     check(store.set_track_rating(banana_id, 0).ok(), "a rating can be cleared");
     store.query_tracks(query, rows, total);
@@ -1017,6 +1019,180 @@ void test_clear_library()
     }
 }
 
+/// The folder hierarchy is derived from track_files, never from the disk.
+///
+/// The fixture is deliberately shallow and asymmetric: a file at the root, two
+/// children, one grandchild, and a sibling whose name shares a prefix with its
+/// neighbour ("Beta" and "BetaX").  A bare prefix match would fold BetaX into
+/// Beta, and that sibling is the only reason this test needs four folders.
+bool build_hierarchy_fixture(mp3::LibraryStore& store, std::string& root)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    root = data_dir() + "/hier";
+    // The library stores folders with '/' whatever the platform, so the fixture
+    // has to spell them that way too: a backslash path would exercise a second
+    // spelling of one directory rather than the hierarchy.
+    std::replace(root.begin(), root.end(), '\\', '/');
+    for (const char* sub : {"", "/Alpha", "/Beta", "/Beta/Nested", "/BetaX"}) {
+        fs::create_directories(root + sub, ec);
+    }
+
+    struct Row {
+        const char* file;
+        const char* title;
+        int64_t frames;
+    };
+    const Row rows[] = {
+        {"/root.wav", "Root Song", 4410},
+        {"/Alpha/a1.wav", "Alpha One", 8820},
+        {"/Alpha/a2.wav", "Alpha Two", 13230},
+        {"/Beta/b1.wav", "Beta One", 17640},
+        {"/Beta/Nested/n1.wav", "Nested One", 22050},
+        {"/BetaX/x1.wav", "BetaX One", 26460},
+    };
+    for (const Row& row : rows) {
+        const std::string path = root + row.file;
+        if (!write_tagged_wav(path, row.title, "Hier", "", "", 0, row.frames)) return false;
+        mp3::RegisterResult result;
+        if (!store.register_file(path, result).ok()) return false;
+    }
+    return true;
+}
+
+void test_folder_hierarchy()
+{
+    std::printf("test_folder_hierarchy\n");
+    const std::string db = temp_db_path("hierarchy.db");
+    remove_db(db);
+
+    mp3::LibraryStore store;
+    if (!store.open(db).ok()) {
+        check(false, "open");
+        return;
+    }
+    std::string root;
+    if (!build_hierarchy_fixture(store, root)) {
+        check(false, "write fixture");
+        return;
+    }
+
+    // The roots are the checked folders no other checked folder contains.
+    {
+        mp3::LibraryFolderStore folders;
+        if (!folders.open(db).ok()) {
+            check(false, "open folder store");
+            return;
+        }
+        check(folders.set_checked(root, true).ok(), "check the parent");
+        check(folders.set_checked(root + "/Alpha", true).ok(), "check a child");
+        check(folders.set_checked(root + "/Beta", true).ok(), "check another child");
+    }
+
+    std::vector<mp3::LibraryFolderEntry> roots;
+    check(store.load_folder_roots(roots).ok(), "load_folder_roots works");
+    check_int("only the outermost checked folder is a root",
+              static_cast<long long>(roots.size()), 1);
+    if (roots.size() == 1) {
+        check_str("the root keeps its full path", roots[0].path, root);
+        check_str("the root row shows only the last segment", roots[0].name, "hier");
+        check_int("the root counts its whole subtree", roots[0].track_count, 6);
+    }
+
+    // One level down: two folders, the grandchild folded into Beta, and the
+    // sibling with the shared prefix standing on its own.
+    std::vector<mp3::LibraryFolderEntry> level;
+    check(store.load_subfolders(root, level).ok(), "load_subfolders works");
+    check_int("three subfolders, one level only", static_cast<long long>(level.size()), 3);
+    if (level.size() == 3) {
+        check_str("sorted by name, first", level[0].name, "Alpha");
+        check_str("sorted by name, second", level[1].name, "Beta");
+        check_str("sorted by name, third", level[2].name, "BetaX");
+        check_str("a child carries its full path", level[0].path, root + "/Alpha");
+        check_int("Alpha counts its files", level[0].track_count, 2);
+        check_int("Beta counts the grandchild too", level[1].track_count, 2);
+        check_int("BetaX is not folded into Beta", level[2].track_count, 1);
+    }
+
+    // The grandchild is a folder of Beta, not of the root.
+    std::vector<mp3::LibraryFolderEntry> nested;
+    check(store.load_subfolders(root + "/Beta", nested).ok(), "load_subfolders on a child works");
+    check_int("one folder below Beta", static_cast<long long>(nested.size()), 1);
+    if (nested.size() == 1) {
+        check_str("the grandchild is Nested", nested[0].name, "Nested");
+        check_int("the grandchild counts its file", nested[0].track_count, 1);
+    }
+
+    // A child's counts are its own subtree, never its parent's.
+    int count = 0;
+    std::int64_t duration = 0;
+    check(store.folder_summary(root, count, duration).ok(), "folder_summary on the root");
+    check_int("the root summary counts the subtree", count, 6);
+    const std::int64_t root_duration = duration;
+
+    int alpha_count = 0;
+    std::int64_t alpha_duration = 0;
+    check(store.folder_summary(root + "/Alpha", alpha_count,
+                                                          alpha_duration).ok(), "folder_summary on Alpha");
+    check_int("Alpha summary", alpha_count, 2);
+
+    // The durations add up: parent == own direct file + each child's subtree.
+    // Asserting the identity rather than a hard-coded sum keeps the test off
+    // whatever rounding the WAV header implies.
+    mp3::TrackQuery direct;
+    direct.filter = mp3::TrackFilter::FolderOnly;
+    direct.folder = root;
+    std::vector<mp3::TrackInfo> direct_rows;
+    int direct_total = 0;
+    check(store.query_tracks(direct, direct_rows, direct_total).ok(), "a FolderOnly query works");
+    check_int("only the file sitting in the root", direct_total, 1);
+    std::int64_t own = 0;
+    for (const mp3::TrackInfo& info : direct_rows) own += info.duration_ms;
+
+    std::int64_t children = 0;
+    for (const mp3::LibraryFolderEntry& entry : level) children += entry.duration_ms;
+    check(root_duration == own + children, "the subtree total is the direct files plus the children");
+
+    // FolderOnly is equality, not a prefix: Alpha's two files are not in the
+    // root's direct listing, and the root's file is not in Alpha's.
+    mp3::TrackQuery alpha_direct;
+    alpha_direct.filter = mp3::TrackFilter::FolderOnly;
+    alpha_direct.folder = root + "/Alpha";
+    std::vector<mp3::TrackInfo> alpha_rows;
+    int alpha_total = 0;
+    check(store.query_tracks(alpha_direct, alpha_rows, alpha_total).ok(), "a FolderOnly query on a child works");
+    check_int("Alpha has two direct files", alpha_total, 2);
+    for (const mp3::TrackInfo& info : alpha_rows) {
+        check(info.path.rfind(root + "/Alpha/", 0) == 0, "a direct row really is in Alpha");
+    }
+
+    // A folder that holds nothing is not a row, but asking about it still
+    // answers zero rather than failing.
+    check(store.folder_summary(root + "/BetaX/empty", count, duration).ok(), "folder_summary on a folder with nothing in it");
+    check_int("an empty folder counts zero", count, 0);
+
+    // The hierarchy never invents a row for a folder that holds no track, even
+    // when the folder exists on disk.
+    std::vector<mp3::LibraryFolderEntry> under_betax;
+    check(store.load_subfolders(root + "/BetaX", under_betax).ok(), "load_subfolders on a folder with nothing in it");
+    check_int("the empty folder has no child rows",
+              static_cast<long long>(under_betax.size()), 0);
+
+    // An explicitly checked child stays hidden: its ancestor root already
+    // speaks for its whole subtree, so the list must not show it twice.
+    {
+        mp3::LibraryFolderStore folders;
+        check(folders.open(db).ok(), "open the folder store again");
+        check(folders.set_checked(root + "/BetaX", true).ok(), "check an unscanned folder");
+    }
+    std::vector<mp3::LibraryFolderEntry> roots_again;
+    check(store.load_folder_roots(roots_again).ok(), "load_folder_roots again");
+    check_int("still one root", static_cast<long long>(roots_again.size()), 1);
+    std::vector<mp3::LibraryFolderEntry> level_again;
+    check(store.load_subfolders(root, level_again).ok(), "load_subfolders again");
+    check_int("the folders are unchanged", static_cast<long long>(level_again.size()), 3);
+}
+
 void test_pinyin_order()
 {
     std::printf("test_pinyin_order\n");
@@ -1092,6 +1268,7 @@ int main()
     test_search();
     test_ratings();
     test_clear_library();
+    test_folder_hierarchy();
     test_pinyin_order();
 
     if (g_failures == 0) {

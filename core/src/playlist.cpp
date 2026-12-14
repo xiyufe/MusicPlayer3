@@ -29,7 +29,7 @@
 namespace mp3 {
 namespace {
 
-/// The subset of docs/DATA_MODEL.md that this feature actually uses.
+/// The subset of docs/DataModel.md that this feature actually uses.
 ///
 /// `playlists` and `playlist_items` are copied column for column so the schema
 /// does not have to change when the sync work lands; the sync columns are
@@ -37,7 +37,7 @@ namespace {
 ///
 /// `playlist_items.track_id` points into the library and carries the entry's
 /// tags: `list_items()` joins `tracks` rather than reading a local copy, so a
-/// tag edited once shows up everywhere (docs/DATA_MODEL.md 2.7.1).  The
+/// tag edited once shows up everywhere (docs/DataModel.md 2.7.1).  The
 /// `ref_*` columns beside it are the sync fallback -- what a peer uses to find
 /// the same song again -- and are never the display source.
 ///
@@ -621,7 +621,7 @@ Status PlaylistStore::list_items(const std::string& playlist_uid,
 
     // Tags come from `tracks`, never from the entry: one copy of the tags means
     // editing a tag once shows up in every list that holds the song
-    // (docs/DATA_MODEL.md 2.7.1).  The entry only contributes identity, order,
+    // (docs/DataModel.md 2.7.1).  The entry only contributes identity, order,
     // and the file this device added it from.
     //
     // LEFT JOIN, not INNER: an entry whose track is gone from the library on

@@ -36,7 +36,7 @@ namespace {
 // trades one documented engine for another: if text ever renders wrong, setting
 // ui/font_engine to "directwrite" in the settings store restores the old
 // behaviour without a rebuild.  There is no settings UI yet; tracked in
-// docs/TODOLIST.md.
+// docs/Todolist.md.
 //
 // Sources, highest priority first:
 //   MP3_FONT_ENGINE=freetype|directwrite   (diagnostics and tests)
@@ -148,7 +148,7 @@ int main(int argc, char* argv[])
     app.setApplicationVersion(QStringLiteral("0.1.0"));
 
     // Material is the shared design language of both front ends (see the
-    // visual spec in docs/ARCHITECTURE.md).  Dense is the desktop variant:
+    // visual spec in docs/Architecture.md).  Dense is the desktop variant:
     // smaller controls and tighter spacing, which is what a mouse-driven window
     // actually wants -- the touch variant looks bloated at 100% scaling.
     QQuickStyle::setStyle(QStringLiteral("Material"));

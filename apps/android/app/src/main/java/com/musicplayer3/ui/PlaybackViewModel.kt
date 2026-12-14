@@ -12,8 +12,15 @@ import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import com.musicplayer3.audio.EXTRA_FINGERPRINT
+import com.musicplayer3.audio.EXTRA_RATING
+import com.musicplayer3.audio.EXTRA_TRACK_ID
+import com.musicplayer3.audio.EXTRA_WORK_KEY
 import com.musicplayer3.audio.LibraryTrack
 import com.musicplayer3.audio.NativePlayer
+import com.musicplayer3.audio.PlayableEntry
+import com.musicplayer3.audio.asPlayable
+import com.musicplayer3.audio.compactPlayable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -175,12 +182,17 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
      * This is the difference between "play this song" and "play this album": the
      * library screen shows a list, so tapping a row has to mean "start here and
      * keep going".  Sending one item at a time would make the queue one track
-     * long, and the next/previous buttons would have nothing to do.
+     * Plays a list of [PlayableEntry] from [startIndex].
+     *
+     * The single entry point every list uses: a track table, a playlist, the saved
+     * queue and the history all arrive here, so "what happens when I tap a row" has
+     * one answer rather than four.  Rows without a path are dropped first, and the
+     * index is recomputed against what is left -- see [compactPlayable].
      */
-    fun playQueue(tracks: List<LibraryTrack>, startIndex: Int) {
-        if (tracks.isEmpty()) return
-        val index = startIndex.coerceIn(0, tracks.size - 1)
-        val items = tracks.map { track -> mediaItemFor(track) }
+    fun playQueue(entries: List<PlayableEntry>, startIndex: Int) {
+        val (playable, index) = compactPlayable(entries, startIndex)
+        if (playable.isEmpty() || index < 0) return
+        val items = playable.map { entry -> mediaItemFor(entry) }
         connection.playQueue(items, index)
     }
 
@@ -210,19 +222,21 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
         _state.value = _state.value.copy(rating = rating.coerceIn(0, 5))
     }
 
-    private fun mediaItemFor(track: LibraryTrack): MediaItem {
+    private fun mediaItemFor(entry: PlayableEntry): MediaItem {
         val metadata = MediaMetadata.Builder()
-            .setTitle(track.title.ifBlank { track.path.substringAfterLast('/') })
+            .setTitle(entry.displayTitle)
             .setIsPlayable(true)
             .setExtras(Bundle().apply {
-                putLong(EXTRA_TRACK_ID, track.id)
-                putInt(EXTRA_RATING, track.rating)
+                putLong(EXTRA_TRACK_ID, entry.trackId)
+                putInt(EXTRA_RATING, entry.rating)
+                putString(EXTRA_FINGERPRINT, entry.fingerprint)
+                putString(EXTRA_WORK_KEY, entry.workKey)
             })
-        if (track.artist.isNotBlank()) metadata.setArtist(track.artist)
-        if (track.album.isNotBlank()) metadata.setAlbumTitle(track.album)
+        if (entry.artist.isNotBlank()) metadata.setArtist(entry.artist)
+        if (entry.album.isNotBlank()) metadata.setAlbumTitle(entry.album)
         return MediaItem.Builder()
-            .setMediaId(track.id.toString())
-            .setUri(Uri.fromFile(java.io.File(track.path)))
+            .setMediaId(entry.trackId.toString())
+            .setUri(Uri.fromFile(java.io.File(entry.path)))
             .setMediaMetadata(metadata.build())
             .build()
     }
@@ -294,13 +308,3 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
         const val TICK_INTERVAL_MS = 50L
     }
 }
-
-/**
- * Keys for the media item extras that carry library data through the session.
- *
- * Extras rather than a side channel because the queue lives in the service: the
- * screen may be gone, rotated, or recreated, and the only thing that survives all
- * three is the `MediaItem` itself.
- */
-internal const val EXTRA_TRACK_ID = "com.musicplayer3.TRACK_ID"
-internal const val EXTRA_RATING = "com.musicplayer3.RATING"

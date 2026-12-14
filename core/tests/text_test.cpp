@@ -4,7 +4,7 @@
 // Tests for the derived-key modules: Unicode normalization, pinyin keys,
 // work keys and the content fingerprint.
 //
-// Every expectation here comes from docs/DATA_MODEL.md sections 3.1, 3.2, 4
+// Every expectation here comes from docs/DataModel.md sections 3.1, 3.2, 4
 // and 4.6.  They are written as literals on purpose: if a normalization change
 // alters an aggregation key, existing statistics stop lining up, so the values
 // are part of the contract and not an implementation detail.

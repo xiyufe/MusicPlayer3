@@ -38,7 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.musicplayer3.audio.LibraryTrack
+import com.musicplayer3.audio.PlayableEntry
 
 /**
  * The app shell: a home screen, five destinations behind a bottom bar, and a
@@ -71,15 +71,19 @@ fun AppShell(
     vm: PlaybackViewModel = viewModel(),
     libraryVm: LibraryViewModel = viewModel(),
 ) {
-    // A track row hands back a filesystem path, not a content:// URI: the library
-    // stores real paths because that is what the scanner can stat.  Handing it to
-    // the same openUri() the file picker uses would fail, since the resolver
-    // cannot open a bare path -- so the path becomes a file:// Uri, and CorePlayer
-    // opens that branch directly.
-    val onPlayQueue: (List<LibraryTrack>, Int) -> Unit = { tracks, index ->
-        if (tracks.isNotEmpty() && tracks[index].path.isNotBlank()) {
-            vm.playQueue(tracks, index)
-        }
+    // A row hands back a filesystem path, not a content:// URI: the library stores
+    // real paths because that is what the scanner can stat.  Handing it to the
+    // same openUri() the file picker uses would fail, since the resolver cannot
+    // open a bare path -- so the path becomes a file:// Uri, and CorePlayer opens
+    // that branch directly.
+    //
+    // The entries arrive already flattened to PlayableEntry by the screen: the
+    // library lists tracks, playlists, the queue and the history, and each of
+    // those is a different row type with the same need (a path, plus the extras
+    // that let the service keep recording history).  Converting here would mean
+    // this one lambda knowing about four models.
+    val onPlayEntries: (List<PlayableEntry>, Int) -> Unit = { entries, index ->
+        vm.playQueue(entries, index)
     }
     val onPlayUri: (android.net.Uri) -> Unit = { uri -> vm.openUri(uri) }
     val state by vm.state.collectAsState()
@@ -111,10 +115,8 @@ fun AppShell(
                             selected = false,
                             onClick = { destination = entry },
                             icon = { Icon(entry.icon, contentDescription = entry.label) },
-                            label = { Text(entry.label) },
                             colors = NavigationBarItemDefaults.colors(
                                 selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                                selectedTextColor = MaterialTheme.colorScheme.onSurface,
                                 indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
                             ),
                         )
@@ -147,21 +149,11 @@ fun AppShell(
                 when (current) {
                     Destination.Library -> LibraryScreen(
                         vm = libraryVm,
-                        onPlayQueue = onPlayQueue,
+                        onPlayEntries = onPlayEntries,
                         onPlayUri = onPlayUri,
                     )
-                    Destination.Playlist -> PlaceholderScreen(
-                        title = "播放列表",
-                        body = "播放列表还没有接上曲库。\n桌面版已经有这个功能，这里等曲库查询接口补齐后照做。",
-                    )
-                    Destination.Equalizer -> PlaceholderScreen(
-                        title = "均衡器与混响",
-                        body = "音频处理属于 v0.5 里程碑。\n这一页现在只是占位，参数会写进设置并在解码后应用。",
-                    )
-                    Destination.History -> PlaceholderScreen(
-                        title = "播放历史",
-                        body = "播放统计已经在记录，但还没有界面。\n这一页会按最近播放列出曲目。",
-                    )
+                    Destination.Equalizer -> EqualizerScreen()
+                    Destination.Stats -> StatsScreen(vm = libraryVm)
                     Destination.Settings -> SettingsScreen()
                 }
             }

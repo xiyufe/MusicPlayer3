@@ -2,7 +2,7 @@
 // Copyright (C) 2026 xiyufe
 //
 // MusicPlayer3 core -- playback history and listening totals
-// (docs/DATA_MODEL.md 2.10, 2.15, 2.15.1).
+// (docs/DataModel.md 2.10, 2.15, 2.15.1).
 //
 // Two tables with different jobs, deliberately not one:
 //
@@ -58,7 +58,7 @@ struct PlayRecord {
     /// record could not be matched across devices.
     std::string track_fingerprint;
 
-    /// Frozen aggregation key (docs/DATA_MODEL.md 4.6).  Empty means the file had
+    /// Frozen aggregation key (docs/DataModel.md 4.6).  Empty means the file had
     /// no title tag, which makes the record "unidentified".
     std::string work_key;
 

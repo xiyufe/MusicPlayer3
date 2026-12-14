@@ -3,7 +3,7 @@
 //
 // MusicPlayer3 core -- the set of music folders the user explicitly checked.
 //
-// Only nodes the user touched have a row (docs/DATA_MODEL.md 2.8.1.1).  A
+// Only nodes the user touched have a row (docs/DataModel.md 2.8.1.1).  A
 // directory's effective state is the nearest explicit ancestor's `checked`, so
 // the table stays proportional to user actions rather than to tree size: a
 // library rooted at one folder is one row no matter how deep it goes.

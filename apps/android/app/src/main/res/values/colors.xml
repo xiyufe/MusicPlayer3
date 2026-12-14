@@ -5,6 +5,6 @@
     <color name="window_background">#141218</color>
 
     <!-- Adaptive icon background: the same seed as Theme.qml on the desktop, so
-         both front ends start from one brand colour (docs/ARCHITECTURE.md 9). -->
+         both front ends start from one brand colour (docs/Architecture.md 9). -->
     <color name="ic_launcher_background">#6750A4</color>
 </resources>

@@ -5,7 +5,7 @@
 //
 // A local implementation rather than libavutil's, because the media library
 // must build without FFmpeg (MP3_HAVE_FFMPEG=0 is a supported configuration,
-// see docs/DEPENDENCIES.md) and the fingerprint is the library's primary key.
+// see docs/Dependencise.md) and the fingerprint is the library's primary key.
 // Pulling in 25 MB of codec for one hash would be the wrong trade.
 //
 // This is plain FIPS 180-4 SHA-256: ~120 lines, no tables, no allocations.

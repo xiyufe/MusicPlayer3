@@ -1168,15 +1168,36 @@ void LibraryController::playRow(int index, bool shuffle)
     const std::vector<TrackInfo>& rows = impl_->tracks.rows();
     if (index < 0 || index >= static_cast<int>(rows.size())) return;
 
+    const std::int64_t tapped_id = rows[static_cast<std::size_t>(index)].id;
+
+    // The queue is the whole category, not the pages read so far.  Scrolling
+    // decides what is on screen; it must not decide what plays next, or a
+    // 1642-row list stops after the 200 that happen to be loaded.  The rows
+    // already in hand are only used to find *which* track was tapped -- its id,
+    // not its position -- and the full set is read with the same filter, sort
+    // and search text the table is showing.
+    std::vector<TrackInfo> all;
+    const int total = impl_->tracks.total();
+    if (total > 0 && impl_->library && impl_->library->is_open()) {
+        int counted = 0;
+        const TrackQuery query = impl_->build_query(0, total);
+        const Status status = impl_->library->query_tracks(query, all, counted);
+        if (!status.ok()) {
+            setLastError(tr("读取曲目失败：%1").arg(QString::fromStdString(status.describe())));
+            all.clear();
+        }
+    }
+    const std::vector<TrackInfo>& source = all.empty() ? rows : all;
+
     // The queue is built from playable rows only, so a listed row without a
     // file must not shift the target index: recount against that filtered list.
     QStringList paths;
-    paths.reserve(static_cast<int>(rows.size()));
+    paths.reserve(static_cast<int>(source.size()));
     int target = -1;
-    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
-        const TrackInfo& track = rows[static_cast<std::size_t>(i)];
+    for (int i = 0; i < static_cast<int>(source.size()); ++i) {
+        const TrackInfo& track = source[static_cast<std::size_t>(i)];
         if (!track.has_local_file || track.path.empty()) continue;
-        if (i == index) target = static_cast<int>(paths.size());
+        if (track.id == tapped_id) target = static_cast<int>(paths.size());
         paths.append(QString::fromStdString(track.path));
     }
     if (target < 0) return;  // The clicked row itself has no file.
@@ -1413,6 +1434,92 @@ QVariantList LibraryController::artistTracks(qint64 artistId)
         if (a.track_no != b.track_no) return a.track_no < b.track_no;
         return a.title < b.title;
     });
+
+    out.reserve(static_cast<qsizetype>(rows.size()));
+    for (const TrackInfo& track : rows) out.push_back(track_tree_row(track));
+    return out;
+}
+
+namespace {
+
+/// One folder row: what the hierarchy screen paints.  `trackCount` and
+/// `durationMs` cover the whole subtree, because the row is read as "how much
+/// music is in here", not "how much is in this one directory".
+QVariantMap folder_row(const LibraryFolderEntry& entry)
+{
+    QVariantMap map;
+    map.insert(QStringLiteral("name"), QString::fromStdString(entry.name));
+    map.insert(QStringLiteral("path"), QString::fromStdString(entry.path));
+    map.insert(QStringLiteral("trackCount"), entry.track_count);
+    map.insert(QStringLiteral("durationMs"), QVariant::fromValue<qint64>(entry.duration_ms));
+    return map;
+}
+
+}  // namespace
+
+QVariantList LibraryController::folderRoots()
+{
+    QVariantList out;
+    if (!impl_->library || !impl_->library->is_open()) return out;
+
+    std::vector<LibraryFolderEntry> roots;
+    const Status status = impl_->library->load_folder_roots(roots);
+    if (!status.ok()) {
+        setLastError(tr("读取曲库文件夹失败：%1").arg(QString::fromStdString(status.describe())));
+        return out;
+    }
+
+    out.reserve(static_cast<qsizetype>(roots.size()));
+    for (const LibraryFolderEntry& root : roots) out.push_back(folder_row(root));
+    return out;
+}
+
+QVariantList LibraryController::subfolders(const QString& path)
+{
+    QVariantList out;
+    if (!impl_->library || !impl_->library->is_open()) return out;
+    if (path.isEmpty()) return folderRoots();
+
+    std::vector<LibraryFolderEntry> rows;
+    const Status status =
+        impl_->library->load_subfolders(path.toStdString(), rows);
+    if (!status.ok()) {
+        setLastError(tr("读取子文件夹失败：%1").arg(QString::fromStdString(status.describe())));
+        return out;
+    }
+
+    out.reserve(static_cast<qsizetype>(rows.size()));
+    for (const LibraryFolderEntry& row : rows) out.push_back(folder_row(row));
+    return out;
+}
+
+QVariantList LibraryController::folderFiles(const QString& path)
+{
+    QVariantList out;
+    if (!impl_->library || !impl_->library->is_open()) return out;
+    if (path.isEmpty()) return out;
+
+    // FolderOnly, not Folder: this list is one level, so a song one directory
+    // down belongs to that directory's row and would be a second copy of it
+    // here.  The limit is sized like an album's -- a directory holding a
+    // thousand files is a badly organised library, not the common case -- and
+    // ordering is left to the store so it matches every other list (pinyin).
+    TrackQuery query;
+    query.filter = TrackFilter::FolderOnly;
+    query.folder = path.toStdString();
+    query.sort = TrackSort::Title;
+    query.ascending = true;
+    query.offset = 0;
+    query.limit = 2000;
+    query.only_present = true;
+
+    std::vector<TrackInfo> rows;
+    int total = 0;
+    const Status status = impl_->library->query_tracks(query, rows, total);
+    if (!status.ok()) {
+        setLastError(tr("读取文件夹曲目失败：%1").arg(QString::fromStdString(status.describe())));
+        return out;
+    }
 
     out.reserve(static_cast<qsizetype>(rows.size()));
     for (const TrackInfo& track : rows) out.push_back(track_tree_row(track));

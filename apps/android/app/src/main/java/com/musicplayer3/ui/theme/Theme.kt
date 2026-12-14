@@ -15,7 +15,7 @@ import androidx.compose.ui.graphics.Color
  *
  * Two things this deliberately does *not* do yet:
  *
- * 1. **Dynamic colour.**  The spec (docs/ARCHITECTURE.md 9 item 3) says Material
+ * 1. **Dynamic colour.**  The spec (docs/Architecture.md 9 item 3) says Material
  *    You is off by default and behind a `ui.dynamic_color` setting.  Wiring it
  *    now would mean every screenshot in the docs is only reproducible on phones
  *    whose wallpaper matches; it goes in with the settings screen, reading the

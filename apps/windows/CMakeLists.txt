@@ -52,6 +52,7 @@ qt_add_qml_module(mp3_windows_app
     QML_FILES
         qml/LibraryNav.qml
         qml/GroupTree.qml
+        qml/FolderHierarchy.qml
         qml/RecentPlays.qml
         qml/StatsPage.qml
         qml/Main.qml

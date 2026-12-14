@@ -12,6 +12,8 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
+import com.musicplayer3.audio.EXTRA_RATING
+import com.musicplayer3.audio.EXTRA_TRACK_ID
 import com.musicplayer3.audio.PlaybackService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -165,15 +167,26 @@ class PlaybackConnection(context: Context) {
      * Media3 deliberately does not dispatch position changes as events -- a
      * 20 Hz stream of them would wake every listener for a number that is already
      * derivable from `currentPosition`.  The screen's ticker calls this instead.
+     *
+     * The update is only published when the whole second changes.  Everything the
+     * screen shows is a whole second ("0:13"), so publishing twenty times a second
+     * only re-ran the whole composition twenty times a second for values that
+     * rendered identically -- that was the stutter.  The scrubber stays smooth
+     * because it animates across the second in between (see `Scrubber`).
      */
     fun refreshPosition() {
         val c = controller ?: return
         if (c.mediaItemCount == 0) return
-        _state.update {
-            it.copy(
-                positionSeconds = c.currentPosition / 1000.0,
-                durationSeconds = if (c.duration > 0) c.duration / 1000.0 else 0.0,
-            )
+        val position = c.currentPosition / 1000.0
+        val duration = if (c.duration > 0) c.duration / 1000.0 else 0.0
+        _state.update { current ->
+            if (current.positionSeconds.toInt() == position.toInt() &&
+                current.durationSeconds == duration
+            ) {
+                current
+            } else {
+                current.copy(positionSeconds = position, durationSeconds = duration)
+            }
         }
     }
 

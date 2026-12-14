@@ -110,6 +110,58 @@ internal val HeartOutlineGlyph: ImageVector
             "16.5 5c2 0 3.5 1.5 3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z",
     )
 
+/**
+ * The library categories that the core icon set cannot express.
+ *
+ * `material-icons-core` has a person, a date and a gear, which covers artist,
+ * year and settings, but nothing for a folder, a disc, a tag or the plain "T"
+ * that marks a title list.  Drawing four paths is cheaper than the several MB
+ * that `material-icons-extended` would add for them, which is the same trade
+ * already made for the transport glyphs above.
+ */
+internal val FolderGlyph: ImageVector
+    get() = glyph(
+        "M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8" +
+            "l-2-2z",
+    )
+
+internal val TitleGlyph: ImageVector
+    get() = glyph("M5 4v3h5.5v12h3V7H19V4z")
+
+internal val AlbumGlyph: ImageVector
+    get() = glyph(
+        "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 14.5c-2.49 " +
+            "0-4.5-2.01-4.5-4.5S9.51 7.5 12 7.5s4.5 2.01 4.5 4.5-2.01 4.5-4.5 4.5zm0-5.5c-.55 " +
+            "0-1 .45-1 1s.45 1 1 1 1-.45 1-1-.45-1-1-1z",
+    )
+
+/** A disc in front of a shelf, for "this album, by this artist". */
+internal val ArtistAlbumGlyph: ImageVector
+    get() = glyph(
+        "M20 2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-2 " +
+            "5h-3v5.5c0 1.38-1.12 2.5-2.5 2.5S10 13.88 10 12.5s1.12-2.5 2.5-2.5c.57 0 " +
+            "1.08.19 1.5.51V5h4v2zM4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6z",
+    )
+
+/** A price tag, for genre: a genre is a label applied to tracks, nothing more. */
+internal val GenreGlyph: ImageVector
+    get() = glyph(
+        "M17.63 5.84C17.27 5.33 16.67 5 16 5L5 5.01C3.9 5.01 3 5.9 3 7v10c0 1.1.9 1.99 2 " +
+            "1.99L16 19c.67 0 1.27-.33 1.63-.84L22 12l-4.37-6.16z",
+    )
+
+/** Three lines with a play triangle, for the play queue. */
+internal val QueueGlyph: ImageVector
+    get() = glyph("M4 6h16v2H4zm0 5h10v2H4zm0 5h6v2H4zm9 0l5 3-5 3z")
+
+/** Bars of increasing height, for the statistics destination. */
+internal val StatsGlyph: ImageVector
+    get() = glyph("M5 9.2h3V19H5zM10.6 5h2.8v14h-2.8zm5.6 8H19v6h-2.8z")
+
+/** A left arrow, for the drill-down header. */
+internal val BackGlyph: ImageVector
+    get() = glyph("M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z")
+
 private fun glyph(pathData: String): ImageVector =
     ImageVector.Builder(
         defaultWidth = 24.dp,

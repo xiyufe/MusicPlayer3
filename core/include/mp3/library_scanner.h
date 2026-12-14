@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 xiyufe
 //
-// MusicPlayer3 core -- folder scanner (docs/DATA_MODEL.md 2.8.2, T-C14).
+// MusicPlayer3 core -- folder scanner (docs/DataModel.md 2.8.2).
 //
 // The scanner walks the folders recorded in `library_folders`, reconciles what
 // it finds against `track_files`, and registers genuinely new files.  It is
@@ -12,7 +12,7 @@
 //
 //   1. Enumerate.  stat() every candidate file, no database writes.  This is
 //      the only pass that touches the tree, and it is what the progress bar
-//      reflects.  100k files cost ~3 s (docs/DATA_MODEL.md 2.8.2).
+//      reflects.  100k files cost ~3 s (docs/DataModel.md 2.8.2).
 //   2. Reconcile.  One transaction: mark every known file absent, then walk the
 //      enumerated list restoring `present` for files that still exist, by path
 //      first and by (size, mtime) second -- the second test is what recognises

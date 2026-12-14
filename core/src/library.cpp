@@ -15,14 +15,17 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "fs_util.h"
 #include "library_schema.h"
 #include "mp3/fingerprint.h"
+#include "mp3/library_folders.h"
 #include "mp3/metadata.h"
 #include "mp3/text_normalize.h"
 #include "sqlite_util.h"
@@ -141,20 +144,26 @@ struct Bind {
 
 void append_filter(const TrackQuery& query, std::string& sql, std::vector<Bind>& binds)
 {
-    auto bind_text = [&](const std::string& value) {
-        sql += "?" + std::to_string(binds.size() + 1);
+    // Allocate a placeholder without writing it into the statement yet.  The
+    // callers that need the same value in several places bind it once and reuse
+    // the returned "?N"; appending first would leave the placeholders bunched
+    // up before the text that gives them their position.
+    auto hold_text = [&](const std::string& value) {
         Bind bind;
         bind.kind = BindKind::Text;
         bind.text = value;
         binds.push_back(std::move(bind));
+        return "?" + std::to_string(binds.size());
     };
-    auto bind_int = [&](std::int64_t value) {
-        sql += "?" + std::to_string(binds.size() + 1);
+    auto hold_int = [&](std::int64_t value) {
         Bind bind;
         bind.kind = BindKind::Int;
         bind.number = value;
         binds.push_back(bind);
+        return "?" + std::to_string(binds.size());
     };
+    auto bind_text = [&](const std::string& value) { sql += hold_text(value); };
+    auto bind_int = [&](std::int64_t value) { sql += hold_int(value); };
 
     if (query.only_present) sql += " AND t.has_local_file = 1";
 
@@ -185,16 +194,31 @@ void append_filter(const TrackQuery& query, std::string& sql, std::vector<Bind>&
             sql += " AND COALESCE(t.year, 0) = ";
             bind_int(query.year);
             break;
-        case TrackFilter::Folder:
-            // Prefix match on the containing folder.  `substr(...) = ?` rather
+        case TrackFilter::Folder: {
+            // The folder and everything below it.  `substr(...) = ?` rather
             // than `LIKE ? || '%'`: a music folder called "100% Hits" must not
             // need escaping, and this form uses length() so an index on
-            // folder_path can still be considered.
+            // folder_path can still be considered.  The folder itself matches
+            // by equality, and the trailing separator is what keeps "Open"
+            // from claiming the sibling "OpenOther".
+            const std::string folder = normalize_folder_path(query.folder);
+            const std::string self = hold_text(folder);
+            const std::string prefix = hold_text(folder);
             sql += " AND EXISTS (SELECT 1 FROM track_files f WHERE f.track_id = t.id"
-                   " AND f.present = 1 AND substr(f.folder_path, 1, length(";
-            bind_text(query.folder);
-            sql += ")) = ";
-            bind_text(query.folder);
+                   " AND f.present = 1 AND (f.folder_path = " + self +
+                   " OR substr(f.folder_path, 1, length(" + self + ") + 1) = " + prefix +
+                   " || '/'))";
+            break;
+        }
+        case TrackFilter::FolderOnly:
+            // Equality, not prefix: the hierarchy lists a folder's subfolders
+            // as rows of their own, so a song sitting one level down belongs to
+            // that row and not to this one.  A trailing separator is stripped
+            // first, because "Music/" and "Music" name the same folder and the
+            // stored folder_path never carries one.
+            sql += " AND EXISTS (SELECT 1 FROM track_files f WHERE f.track_id = t.id"
+                   " AND f.present = 1 AND f.folder_path = ";
+            bind_text(normalize_folder_path(query.folder));
             sql += ")";
             break;
         case TrackFilter::Search:
@@ -223,7 +247,7 @@ void append_filter(const TrackQuery& query, std::string& sql, std::vector<Bind>&
 /// The ORDER BY expression for one sort column.
 ///
 /// Text columns sort by pinyin where the row has a reading and by the
-/// normalised text otherwise, which is the rule in docs/DATA_MODEL.md 3.2 and
+/// normalised text otherwise, which is the rule in docs/DataModel.md 3.2 and
 /// the one requirement docs/WindowsUI.md states outright.  Every caller appends
 /// `, t.id` afterwards so a page boundary can never fall inside a tie.
 const char* sort_expression(TrackSort sort)
@@ -573,7 +597,7 @@ Status LibraryStore::register_file(const std::string& path, RegisterResult& out)
     const Status tags = read_metadata(path, meta);
     if (!tags) {
         // "No metadata backend compiled in" is not a reason to refuse the file:
-        // docs/ARCHITECTURE.md 6 promises the library still works without
+        // docs/Architecture.md 6 promises the library still works without
         // TagLib, and a file whose tags cannot be read is exactly the untagged
         // case the rest of this function already handles (title falls back to
         // the file name).  Every other failure -- cannot open, unreadable,
@@ -585,6 +609,11 @@ Status LibraryStore::register_file(const std::string& path, RegisterResult& out)
     std::string folder;
     std::string file_name;
     split_path(path, folder, file_name);
+    // The scanner stores normalised folders, and track_files.folder_path is
+    // compared with '/' prefixed matching, so a path that arrived with
+    // backslashes (a playlist import, a hand-built URI) is normalised here
+    // too rather than stored in a second spelling of the same directory.
+    if (!folder.empty()) folder = normalize_folder_path(folder);
 
     // A file with no title tag still needs a title: the library shows file
     // names for untagged files rather than blanks.
@@ -592,7 +621,7 @@ Status LibraryStore::register_file(const std::string& path, RegisterResult& out)
 
     // work_key is the statistics aggregation key.  It needs both halves to mean
     // anything, so an untagged file gets NULL and is counted as "unidentified"
-    // (docs/DATA_MODEL.md 4.6).  Deriving it from the file name instead would
+    // (docs/DataModel.md 4.6).  Deriving it from the file name instead would
     // merge every track of an album named "01" into one work.
     std::string work_key;
     if (!meta.title.empty() && !meta.artist.empty()) {
@@ -738,7 +767,7 @@ VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16,
 
         // Search is a plain derived table rather than FTS5: measured at 1.2 ms
         // for a 20000-row LIKE scan, which is fast enough for a debounced
-        // search box (docs/DATA_MODEL.md 2.11).
+        // search box (docs/DataModel.md 2.11).
         detail::Stmt search(impl_->db,
                             "INSERT OR REPLACE INTO tracks_search(track_id, title_norm, "
                             "artist_norm, album_norm) VALUES(?1, ?2, ?3, ?4)");
@@ -1046,6 +1075,201 @@ SELECT 0, CAST(COALESCE(t.year, 0) AS TEXT), '', COUNT(t.id), 0
     return Status::success();
 }
 
+namespace {
+
+/// The subtree of one folder, as an SQL fragment over `track_files f`.
+///
+/// Two clauses, because the folder itself matches once by equality and its
+/// descendants match by the prefix with a trailing separator.  The separator is
+/// what keeps "Open" from claiming "OpenOther": a bare prefix match would put
+/// a sibling's tracks under the wrong row.
+constexpr const char* kSubtreeOf =
+    "(f.folder_path = ?1"
+    " OR substr(f.folder_path, 1, length(?1) + 1) = ?1 || '/')";
+
+/// The name a root row shows: the last segment of its path.
+///
+/// "D:/Music/Open" is "Open" and "/storage/emulated/0/Music" is "Music".  The
+/// hierarchy has no breadcrumb, so the row is the only place the name appears;
+/// the full path is still what opening the row uses.
+std::string folder_display_name(const std::string& path)
+{
+    const std::size_t cut = path.find_last_of('/');
+    if (cut == std::string::npos) return path;      // "D:" or a bare name
+    const std::string tail = path.substr(cut + 1);
+    // A path that ends in a separator, or the filesystem root itself: nothing
+    // after the last slash means the whole path is the name.
+    return tail.empty() ? path : tail;
+}
+
+/// Sort key for a folder name: pinyin where the name has Han characters, the
+/// normalised text otherwise.
+///
+/// Folder names are not rows anywhere, so they have no stored pinyin key to
+/// COALESCE over; this is the same rule as make_pinyin_key() callers apply when
+/// a name is first stored (see library.cpp's insert_artist), applied at read
+/// time to a handful of names per level.
+std::string folder_sort_key(const std::string& name)
+{
+    if (has_han_characters(name)) return make_pinyin_key(name);
+    return normalize_name(name);
+}
+
+/// Sort a level of the hierarchy in place: pinyin order, ties by name.
+void sort_folder_entries(std::vector<LibraryFolderEntry>& entries)
+{
+    std::vector<std::string> keys;
+    keys.reserve(entries.size());
+    for (const LibraryFolderEntry& entry : entries) keys.push_back(folder_sort_key(entry.name));
+
+    std::vector<std::size_t> order(entries.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        if (keys[a] != keys[b]) return keys[a] < keys[b];
+        return entries[a].name < entries[b].name;
+    });
+
+    std::vector<LibraryFolderEntry> sorted;
+    sorted.reserve(entries.size());
+    for (const std::size_t index : order) sorted.push_back(std::move(entries[index]));
+    entries = std::move(sorted);
+}
+
+/// The track count and total duration of one folder's subtree.
+///
+/// DISTINCT over the track id because one track can have several files (the
+/// same recording filed twice), and a folder list that counts it twice would
+/// disagree with the track table below it.
+Status read_subtree_totals(sqlite3* db, const std::string& folder, int& track_count,
+                           std::int64_t& duration_ms)
+{
+    track_count = 0;
+    duration_ms = 0;
+
+    const std::string sql = std::string("SELECT COUNT(*), COALESCE(SUM(t.duration_ms), 0)"
+                                        "  FROM (SELECT DISTINCT t.id, t.duration_ms"
+                                        "          FROM track_files f"
+                                        "          JOIN tracks t ON t.id = f.track_id"
+                                        "         WHERE f.present = 1 AND t.has_local_file = 1"
+                                        "           AND ") +
+                           kSubtreeOf + ") t";
+    detail::Stmt st(db, sql.c_str());
+    if (!st.ok()) return detail::db_error(db, "prepare folder summary");
+    st.bind_text(1, folder);
+    if (st.step() != SQLITE_ROW) return detail::db_error(db, "count folder tracks");
+    track_count = static_cast<int>(st.int64(0));
+    duration_ms = st.int64(1);
+    return Status::success();
+}
+
+}  // namespace
+
+Status LibraryStore::load_subfolders(const std::string& folder,
+                                     std::vector<LibraryFolderEntry>& out) const
+{
+    out.clear();
+    if (impl_->db == nullptr) {
+        return make_error(ErrorCode::InvalidState, "library is not open");
+    }
+
+    const std::string base = normalize_folder_path(folder);
+    if (base.empty()) return Status::success();
+
+    // One row per folder that directly contains a scanned track.  The name is
+    // the segment between the base and the next separator, so a track three
+    // levels down still only names its first-level folder.  DISTINCT on the id
+    // keeps a track with two files from being counted twice.
+    const std::string sql = std::string(
+                                "SELECT CASE WHEN instr(rest, '/') = 0 THEN rest"
+                                "            ELSE substr(rest, 1, instr(rest, '/') - 1) END AS name,"
+                                "       COUNT(*), COALESCE(SUM(duration_ms), 0)"
+                                "  FROM (SELECT DISTINCT t.id, t.duration_ms,"
+                                "               substr(f.folder_path, length(?1) + 2) AS rest"
+                                "          FROM track_files f"
+                                "          JOIN tracks t ON t.id = f.track_id"
+                                "         WHERE f.present = 1 AND t.has_local_file = 1"
+                                "           AND substr(f.folder_path, 1, length(?1) + 1) = ?1 || '/'"
+                                "       )"
+                                " GROUP BY name") ;
+
+    detail::Stmt st(impl_->db, sql.c_str());
+    if (!st.ok()) return detail::db_error(impl_->db, "prepare subfolder list");
+    st.bind_text(1, base);
+    while (st.step() == SQLITE_ROW) {
+        LibraryFolderEntry entry;
+        entry.name = st.text(0);
+        entry.path = base + "/" + entry.name;
+        entry.track_count = static_cast<int>(st.int64(1));
+        entry.duration_ms = st.int64(2);
+        out.push_back(std::move(entry));
+    }
+    sort_folder_entries(out);
+    return Status::success();
+}
+
+Status LibraryStore::load_folder_roots(std::vector<LibraryFolderEntry>& out) const
+{
+    out.clear();
+    if (impl_->db == nullptr) {
+        return make_error(ErrorCode::InvalidState, "library is not open");
+    }
+
+    // The roots are the checked folders that no other checked folder contains.
+    // library_folders only holds nodes the user touched, and set_checked()
+    // already drops the explicit nodes below a newly checked one, so the
+    // descendant test here is what covers a root ticked before its child.
+    std::vector<LibraryFolder> nodes;
+    {
+        const std::string sql = "SELECT path, checked FROM library_folders ORDER BY path";
+        detail::Stmt st(impl_->db, sql.c_str());
+        if (!st.ok()) return detail::db_error(impl_->db, "prepare library folders");
+        while (st.step() == SQLITE_ROW) {
+            LibraryFolder node;
+            node.path = st.text(0);
+            node.checked = st.int64(1) != 0;
+            nodes.push_back(std::move(node));
+        }
+    }
+
+    std::vector<std::string> roots;
+    for (const LibraryFolder& node : nodes) {
+        if (!node.checked) continue;
+        bool covered = false;
+        for (const LibraryFolder& other : nodes) {
+            if (other.checked && other.path != node.path &&
+                folder_is_descendant(node.path, other.path)) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) roots.push_back(normalize_folder_path(node.path));
+    }
+
+    // A root the user just ticked has no scanned track yet, and the row has to
+    // exist anyway (0 首) -- an invisible checkbox reads as a broken one.
+    for (const std::string& root : roots) {
+        LibraryFolderEntry entry;
+        entry.path = root;
+        entry.name = folder_display_name(root);
+        const Status st = read_subtree_totals(impl_->db, root, entry.track_count,
+                                              entry.duration_ms);
+        if (!st.ok()) return st;
+        out.push_back(std::move(entry));
+    }
+    sort_folder_entries(out);
+    return Status::success();
+}
+
+Status LibraryStore::folder_summary(const std::string& folder, int& track_count,
+                                    std::int64_t& duration_ms) const
+{
+    if (impl_->db == nullptr) {
+        return make_error(ErrorCode::InvalidState, "library is not open");
+    }
+    return read_subtree_totals(impl_->db, normalize_folder_path(folder), track_count,
+                               duration_ms);
+}
+
 Status LibraryStore::query_tracks(const TrackQuery& query, std::vector<TrackInfo>& out,
                                   int& total) const
 {
@@ -1094,7 +1318,7 @@ Status LibraryStore::query_tracks(const TrackQuery& query, std::vector<TrackInfo
     sql += sort_expression(query.sort);
     sql += query.ascending ? " ASC" : " DESC";
     // A tie has to break deterministically or a page boundary can repeat or
-    // drop a row (docs/DATA_MODEL.md 6.7).
+    // drop a row (docs/DataModel.md 6.7).
     sql += ", t.id ASC LIMIT ?";
     sql += std::to_string(binds.size() + 1);
     sql += " OFFSET ?";
@@ -1132,7 +1356,7 @@ Status LibraryStore::set_track_rating(std::int64_t track_id, int rating)
     }
 
     // Ratings are keyed by fingerprint rather than by track id
-    // (docs/DATA_MODEL.md 2.14), so the id is resolved first.  A rating of 0 is
+    // (docs/DataModel.md 2.14), so the id is resolved first.  A rating of 0 is
     // a real value meaning "cleared" and is stored, not deleted.
     std::string fingerprint;
     {
@@ -1181,7 +1405,7 @@ Status LibraryStore::delete_tracks(const std::vector<std::int64_t>& track_ids, i
         return status;
     };
 
-    // A plain DELETE, deliberately.  docs/DATA_MODEL.md 2.4: the library does
+    // A plain DELETE, deliberately.  docs/DataModel.md 2.4: the library does
     // not sync, so a deletion is not something that has to travel anywhere --
     // no tombstone, no `deleted_at`.  The cascade takes `track_files`,
     // `track_artists` and `tracks_search`; playlist entries survive because
@@ -1269,6 +1493,26 @@ Status LibraryStore::track_count(int& out) const
 Status LibraryStore::load_groups(GroupKind, std::vector<LibraryGroup>& out) const
 {
     out.clear();
+    return make_error(ErrorCode::NotSupported, "built without SQLite");
+}
+
+Status LibraryStore::load_subfolders(const std::string&, std::vector<LibraryFolderEntry>& out) const
+{
+    out.clear();
+    return make_error(ErrorCode::NotSupported, "built without SQLite");
+}
+
+Status LibraryStore::load_folder_roots(std::vector<LibraryFolderEntry>& out) const
+{
+    out.clear();
+    return make_error(ErrorCode::NotSupported, "built without SQLite");
+}
+
+Status LibraryStore::folder_summary(const std::string&, int& track_count,
+                                    std::int64_t& duration_ms) const
+{
+    track_count = 0;
+    duration_ms = 0;
     return make_error(ErrorCode::NotSupported, "built without SQLite");
 }
 

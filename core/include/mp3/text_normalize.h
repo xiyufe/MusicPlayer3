@@ -5,7 +5,7 @@
 //
 // Everything here is pure text: no database, no files, no decoder.  It exists
 // so that the same string always produces the same key on Windows and Android,
-// which is the property the whole library design leans on (docs/DATA_MODEL.md
+// which is the property the whole library design leans on (docs/DataModel.md
 // sections 3 and 4.6).
 //
 // Three keys, three jobs:
@@ -20,7 +20,7 @@
 //   make_pinyin_key()  sort key for Chinese names.  Stored in `pinyin_key`.
 //
 // The pinyin table is generated data (core/src/pinyin_data.cpp); see
-// docs/DATA_MODEL.md 3.2 for why it is a stored column rather than a collation.
+// docs/DataModel.md 3.2 for why it is a stored column rather than a collation.
 
 #ifndef MP3_TEXT_NORMALIZE_H_
 #define MP3_TEXT_NORMALIZE_H_
@@ -32,7 +32,7 @@
 
 namespace mp3 {
 
-/// Matching key for a name (docs/DATA_MODEL.md 3.1).
+/// Matching key for a name (docs/DataModel.md 3.1).
 ///
 /// Five steps: NFC, case folding, strip diacritics, collapse whitespace runs to
 /// one space and trim, drop a leading "the ".  Used for `artists.name_norm`,
@@ -42,7 +42,7 @@ namespace mp3 {
 /// Never used for display: `name` keeps the string exactly as tagged.
 MP3_API std::string normalize_name(std::string_view text);
 
-/// Statistics aggregation key (docs/DATA_MODEL.md 4.6).
+/// Statistics aggregation key (docs/DataModel.md 4.6).
 ///
 /// `work_key = work_part(artist) + '\x1f' + work_part(title)`, where
 /// `work_part` is NFKC + case folding with all whitespace and a fixed set of
@@ -55,7 +55,7 @@ MP3_API std::string normalize_name(std::string_view text);
 /// differently, so taking the raw tag would split one song into two works.
 MP3_API std::string make_work_key(std::string_view artist, std::string_view title);
 
-/// Sort key for Chinese names (docs/DATA_MODEL.md 3.2).
+/// Sort key for Chinese names (docs/DataModel.md 3.2).
 ///
 /// One segment per code point, joined with '\x00': a Han character contributes
 /// its toneless pinyin ("zhou"), anything else contributes its own folded UTF-8

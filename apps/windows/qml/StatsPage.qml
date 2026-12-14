@@ -54,7 +54,7 @@ Rectangle {
                     font.weight: Theme.fontWeightHeading
                 }
                 Text {
-                    text: "总收听时长"
+                    text: "总时长"
                     color: Theme.colorTextTertiary
                     font.pixelSize: Theme.fontSmall
                 }
@@ -90,7 +90,7 @@ Rectangle {
             Layout.leftMargin: 12
             Layout.rightMargin: 12
             Text {
-                text: "听得最多的曲目"
+                text: "次数排行"
                 color: Theme.colorTextSecondary
                 font.pixelSize: Theme.fontBodySmall
             }
@@ -107,7 +107,7 @@ Rectangle {
             Layout.rightMargin: 12
             Layout.topMargin: Theme.spacingSm
             visible: page.topEntries.length === 0 && page.totals.songCount > 0
-            text: "还没有听满一半的曲目。听够一半才算一次播放，跳过的只计入时长。"
+            text: "超过阈值才计一次播放，跳过的只计入总时长。"
             color: Theme.colorTextTertiary
             font.pixelSize: Theme.fontSmall
             wrapMode: Text.WordWrap

@@ -87,9 +87,9 @@ play_stats_test_data/
 # ---- Third-party reference screenshots ----
 # Someone else's UI screenshots, kept locally as measurement references only.
 # 参考图/   was collected while evaluating whether to adopt a component library;
-#           the conclusion it informed is recorded in docs/DEPENDENCIES.md 3.4.
+#           the conclusion it informed is recorded in docs/Why.md 5.4.
 # 参考图0/  the same, from the second round of that evaluation.
-# 参考图1/  the five phone screenshots that docs/AndroidUI-1.md measures pixel by
+# 参考图1/  the five phone screenshots that docs/AndroidUI.md measures pixel by
 #           pixel.  The document ships without them on purpose: it records what
 #           was measured, and a clone without the pictures can still follow the
 #           numbers.  None of these belong in a GPL repository.

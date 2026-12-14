@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 xiyufe
 //
-// MusicPlayer3 core -- the `settings` table (docs/DATA_MODEL.md 2.8).
+// MusicPlayer3 core -- the `settings` table (docs/DataModel.md 2.8).
 //
 // Values are JSON scalars in a TEXT column rather than typed columns: the key
 // set grows every release, and a schema migration per new toggle is not worth

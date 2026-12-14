@@ -1,9 +1,9 @@
-// Settings page (T-C15).
+// Settings page.
 //
 // One page, tabs across the top for the first level, and no deeper nesting: a
 // tab shows its settings directly, each row titled with a small description
 // underneath.  That is the Windows shape of the shared information
-// architecture; Android gets stacked pages instead (ARCHITECTURE 9).
+// architecture; Android gets stacked pages instead (Architecture 9).
 //
 // Only the 曲库 section is wired to real behaviour so far.  Everything else is
 // a row with a TODO badge and, where the eventual control is a switch or a
@@ -396,7 +396,7 @@ Rectangle {
                                         // the model, not the control, owns the
                                         // state.  A partially checked row reads as
                                         // "checked" to the user, matching
-                                        // DATA_MODEL 2.8.1.2.
+                                        // DataModel 2.8.1.2.
                                         CheckBox {
                                             anchors.centerIn: parent
                                             tristate: true

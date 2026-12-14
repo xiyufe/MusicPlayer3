@@ -157,7 +157,7 @@ public:
     /// play_queue would be a second source of truth for what is queued.
     Q_INVOKABLE QVariantList queueEntries(const QVariantList& rows) const;
 
-    // --- play history and listening statistics (docs/DATA_MODEL.md 2.15) -----
+    // --- play history and listening statistics (docs/DataModel.md 2.15) -----
     // Read-only views over the store this object already holds.  They live here
     // rather than on a controller of their own because opening a second
     // connection to the same file just to read rows buys nothing: the history is
@@ -270,7 +270,7 @@ private:
     /// track is auto-advanced exactly once rather than on every poll tick.
     bool awaiting_advance_ = false;
 
-    /// Play history (docs/DATA_MODEL.md 2.10, 2.15), on the same database file as
+    /// Play history (docs/DataModel.md 2.10, 2.15), on the same database file as
     /// the queue.  The settings store is opened first because it is the only
     /// thing that mints `meta.device_id`, and a play record needs one.
     ///

@@ -128,7 +128,7 @@ Rectangle {
             spacing: Theme.spacingMd
 
             Text {
-                text: "最近播放"
+                text: "播放历史"
                 color: Theme.colorTextHeading
                 font.pixelSize: Theme.fontSubtitle
                 font.weight: Theme.fontWeightHeading

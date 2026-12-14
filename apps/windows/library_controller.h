@@ -335,6 +335,29 @@ public:
     /// than a row of its own.
     Q_INVOKABLE QVariantList artistTracks(qint64 artistId);
 
+    // --- Folder hierarchy ---------------------------------------------------
+    // One level of the folder tree at a time, read from the scan results rather
+    // than from the disk.  The whole hierarchy is a screen of its own in the
+    // wide column: a 200 px rail can hold a list of categories but not a tree
+    // whose rows need a count and a duration next to them.
+    //
+    // Every one of these takes and returns normalised paths ('/' separators),
+    // because that is what track_files stores; a row's `path` is passed straight
+    // back in when the user opens it.
+    /// The roots: checked folders no other checked folder contains, as
+    /// `[{name, path, trackCount, durationMs}]`.  A root with no tracks is still
+    /// a row with 0 -- it was just ticked, and a checkbox that produces nothing
+    /// reads as broken.
+    Q_INVOKABLE QVariantList folderRoots();
+
+    /// The folders directly inside `path`, same shape as `folderRoots()`.
+    Q_INVOKABLE QVariantList subfolders(const QString& path);
+
+    /// The files directly inside `path`, not the ones below it: the list is one
+    /// level, so what is visible here is what plays when a row here is played.
+    /// Same shape as `albumTracks()`.
+    Q_INVOKABLE QVariantList folderFiles(const QString& path);
+
     Q_INVOKABLE void setSort(int column, bool ascending);
     Q_INVOKABLE void toggleSort(int column);
     Q_INVOKABLE void setSearchText(const QString& text);
@@ -364,7 +387,7 @@ public:
     /// one handle both views share.  Returns how many tracks were removed.
     Q_INVOKABLE int deleteTrackIds(const QVariantList& ids);
 
-    /// Empty the library (T-C16): every track, artist and album row goes, the
+    /// Empty the library: every track, artist and album row goes, the
     /// audio files stay.  Folder choices, playlists, the queue, the ratings and
     /// the play history all survive -- they are separate tables, and the ratings
     /// and history are keyed by fingerprint so they come back with the files.

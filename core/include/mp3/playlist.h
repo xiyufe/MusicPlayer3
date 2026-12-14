@@ -9,7 +9,7 @@
 //
 // Entries do not carry tags.  Each entry records `track_id`, a pointer into the
 // media library, and `list_items()` joins `tracks` to read the title, artist,
-// album and duration from there (docs/DATA_MODEL.md 2.7.1).  One copy of the
+// album and duration from there (docs/DataModel.md 2.7.1).  One copy of the
 // tags means editing a tag once, not once per list that happens to contain the
 // song.
 //

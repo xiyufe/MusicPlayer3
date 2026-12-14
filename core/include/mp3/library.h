@@ -5,7 +5,7 @@
 //
 // This is the one place that owns tag data.  A playlist entry or a queue entry
 // stores nothing but a `track_id`; everything shown about it comes from here
-// (docs/DATA_MODEL.md section 2.7.1).  Two consequences worth stating up front:
+// (docs/DataModel.md section 2.7.1).  Two consequences worth stating up front:
 //
 //   * Deleting a track row is the only way a name changes everywhere at once.
 //     There is no second copy to keep in step, which is exactly the point.
@@ -67,11 +67,11 @@ struct TrackInfo {
     /// One present file, for playing.  Empty when `has_local_file` is false.
     std::string path;
 
-    /// Star rating 0-5; 0 means unrated (docs/DATA_MODEL.md 2.14).
+    /// Star rating 0-5; 0 means unrated (docs/DataModel.md 2.14).
     int rating = 0;
 
     /// Statistics aggregation key, frozen when the track was registered
-    /// (docs/DATA_MODEL.md 2.10).  Empty for a file with no artist or title tag,
+    /// (docs/DataModel.md 2.10).  Empty for a file with no artist or title tag,
     /// which is what makes it "unidentified" for the play counters.
     ///
     /// Read from `tracks.work_key` rather than recomputed here: the key is built
@@ -104,6 +104,19 @@ struct LibraryGroup {
     /// and expanding a pair has to filter by *both*, or a compilation would show
     /// every collaborator's tracks under every collaborator.
     std::int64_t detail_id = 0;
+};
+
+/// One row of the folder hierarchy: a subfolder of the folder being read.
+///
+/// The counts cover the whole subtree, not just the files sitting directly in
+/// `name`, because that is the number the row shows: "Chinese_etc  924 首" has
+/// to mean 924 tracks somewhere below it, or opening the row would contradict
+/// the number that invited the user in.
+struct LibraryFolderEntry {
+    std::string name;  ///< the folder's own name, as the row shows it
+    std::string path;  ///< its full path, for opening it
+    int track_count = 0;
+    std::int64_t duration_ms = 0;
 };
 
 /// Which browse list to build.  These are the left rail's entries in
@@ -144,10 +157,17 @@ enum class TrackFilter : std::int32_t {
     /// per performer, so expanding one of those rows must not show the other
     /// performers' tracks.
     AlbumArtist = 7,
+    /// Tracks whose file sits directly in `folder`, subfolders excluded.
+    ///
+    /// The folder hierarchy shows a folder's own files, not everything below
+    /// it: the subfolders are rows of their own, and listing their tracks here
+    /// would show the same song twice on one screen.  Folder (above) is the
+    /// other reading of "in this folder" and keeps its prefix semantics.
+    FolderOnly = 8,
 };
 
 /// A paged track query.  `offset`/`limit` are the cursor pagination from
-/// docs/DATA_MODEL.md section 6.7: the UI asks for 200 rows at a time rather
+/// docs/DataModel.md section 6.7: the UI asks for 200 rows at a time rather
 /// than materialising 100k rows, and every sort appends `t.id` so pages can
 /// neither repeat nor skip a row.
 struct TrackQuery {
@@ -206,10 +226,10 @@ public:
     /// Delete tracks from the library, leaving the audio files alone.
     ///
     /// A plain `DELETE` on `tracks`, with no tombstone: the library does not
-    /// sync, so there is nobody to tell (docs/DATA_MODEL.md 2.4).  The cascade
+    /// sync, so there is nobody to tell (docs/DataModel.md 2.4).  The cascade
     /// removes `track_files`, `track_artists` and `tracks_search`; playlist
     /// entries keep their row and fall back to `ref_*` because their `track_id`
-    /// is `ON DELETE SET NULL` (docs/DATA_MODEL.md 2.7).
+    /// is `ON DELETE SET NULL` (docs/DataModel.md 2.7).
     ///
     /// Because nothing is recorded, a file that is still on disk will be
     /// registered again by the next scan.  Deleting from the library is
@@ -259,22 +279,52 @@ public:
     /// Every row carries its track count, so the UI can show "艺术家 (12)"
     /// without a second query, and the list is ordered by pinyin key where one
     /// exists -- `COALESCE(pinyin_key, name_norm)` is the documented order in
-    /// docs/DATA_MODEL.md section 3.2.
+    /// docs/DataModel.md section 3.2.
     Status load_groups(GroupKind kind, std::vector<LibraryGroup>& out) const;
+
+    /// One level of the folder hierarchy: the folders directly inside `folder`,
+    /// each with the track count and total duration of its whole subtree.
+    ///
+    /// Read from `track_files`, never from the disk.  A folder that holds no
+    /// scanned track has no row here, which is what the screen wants: it shows
+    /// the library the scanner built, so a directory the scanner skipped (or
+    /// has not reached yet) must not appear as an empty row that opens onto
+    /// nothing.  `folder` is normalised first, so a trailing separator or a
+    /// backslash names the same folder.
+    ///
+    /// Ordered by the pinyin key of the folder name, the same rule the other
+    /// browse lists follow (docs/DataModel.md 3.2).
+    Status load_subfolders(const std::string& folder,
+                           std::vector<LibraryFolderEntry>& out) const;
+
+    /// The first level of the folder hierarchy: the folders the user checked
+    /// that are not inside another checked one, with their subtree counts.
+    ///
+    /// The only list built from `library_folders` instead of from a folder's
+    /// contents, because it answers "where does my library start".  A root with
+    /// no tracks is still a row, with 0 -- the user just ticked it, and a
+    /// checkbox that produces nothing visible reads as a broken checkbox.
+    Status load_folder_roots(std::vector<LibraryFolderEntry>& out) const;
+
+    /// Tracks and milliseconds under `folder`, subfolders included.  The number
+    /// a folder row shows; `load_subfolders()` returns it for a whole level at
+    /// once, so this is for a single folder (a root, or one being opened).
+    Status folder_summary(const std::string& folder, int& track_count,
+                          std::int64_t& duration_ms) const;
 
     /// One page of tracks for the right-hand table.
     ///
     /// Returns the page in `out` and the number of rows the *whole* filter
     /// matches in `total` (so the UI can say "1-200 of 1482").  A page is cut
     /// with LIMIT/OFFSET and every sort appends `t.id`, which is what keeps
-    /// pages from repeating or skipping a row (docs/DATA_MODEL.md 6.7).
+    /// pages from repeating or skipping a row (docs/DataModel.md 6.7).
     Status query_tracks(const TrackQuery& query, std::vector<TrackInfo>& out,
                         int& total) const;
 
     /// Set (or clear, with 0) one track's star rating.
     ///
     /// Stored against the fingerprint, not the track id, so a re-registered
-    /// file keeps its rating (docs/DATA_MODEL.md 2.14).
+    /// file keeps its rating (docs/DataModel.md 2.14).
     Status set_track_rating(std::int64_t track_id, int rating);
 
 private:

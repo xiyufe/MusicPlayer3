@@ -19,7 +19,7 @@ android {
     defaultConfig {
         applicationId = "com.musicplayer3"
         // 26 is AAudio's floor (Android 8.0) and the oldest version the audio
-        // path in docs/ARCHITECTURE.md commits to supporting.
+        // path in docs/Architecture.md commits to supporting.
         minSdk = 26
         targetSdk = 36
         versionCode = 1
@@ -98,7 +98,7 @@ android {
             isMinifyEnabled = false
             // Symbols go to app-release-unsigned-symbols.zip, not into the
             // APK.  See the note in the debug block: keeping them inline was
-            // 6.7 MB of the 20 MB budget (docs/DEPENDENCIES.md 6).
+            // 6.7 MB of the 20 MB budget (docs/Dependencise.md 6).
             ndk {
                 debugSymbolLevel = "FULL"
             }
@@ -158,7 +158,7 @@ dependencies {
     // keeps the process alive with the screen off.  Writing that by hand is
     // several hundred lines of MediaSessionCompat plus a pile of SDK-level
     // branches; this is the one place where not reinventing the wheel is worth
-    // a dependency (docs/DEPENDENCIES.md 3.2).
+    // a dependency (docs/Dependencise.md 3.2).
     implementation("androidx.media3:media3-session:1.11.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")

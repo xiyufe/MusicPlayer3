@@ -75,7 +75,7 @@ struct QueueEntry {
 
     // Display text, filled from the library when the queue is loaded.  Nothing
     // here is stored: the queue holds paths and library ids, and the library is
-    // the only place tags live (docs/DATA_MODEL.md 2.7.1).  An empty title means
+    // the only place tags live (docs/DataModel.md 2.7.1).  An empty title means
     // "the library does not have this file", never "this file has no name".
     std::string title;
     std::string artist;

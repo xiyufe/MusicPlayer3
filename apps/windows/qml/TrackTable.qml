@@ -294,7 +294,7 @@ Rectangle {
 
             // Search.  The delay is deliberate: each keystroke is a query, and
             // typing "love" would otherwise run four.  150 ms is the shortest
-            // delay that still feels instant (docs/DATA_MODEL.md 2.11).
+            // delay that still feels instant (docs/DataModel.md 2.11).
             TextField {
                 id: searchField
                 Layout.preferredWidth: Math.max(120, Math.min(220, table.width * 0.22))
@@ -1015,7 +1015,7 @@ Rectangle {
                     // two different outcomes, and the setting is what decides
                     // which one happens.  The no-delete branch cannot promise that
                     // a later scan will skip the song: the library keeps no record
-                    // of a deletion (docs/DATA_MODEL.md 2.4), so a file left on
+                    // of a deletion (docs/DataModel.md 2.4), so a file left on
                     // disk is registered again by the next scan.
                     text: library.deleteFilesOnRemoval
                         ? "音频文件会一并删除，无法撤销。"

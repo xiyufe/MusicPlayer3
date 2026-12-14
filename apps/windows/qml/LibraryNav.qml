@@ -4,11 +4,11 @@
 // The left column: how the library is organised.
 //
 // It is one column whose *top* section changes content.  Normally that is the
-// category list (folder tree, title, artists, ...); picking a category that has
-// rows under it replaces that section with those rows and a back arrow.  The
-// page section underneath never moves, because "播放列表" and "队列" are places
-// to go rather than ways to filter the library, and hiding them while browsing
-// artists would make the column feel like a different screen.
+// category list (title, artists, ...); picking a category that has rows under it
+// replaces that section with those rows and a back arrow.  The page section
+// underneath never moves, because "播放列表" and "队列" are places to go rather
+// than ways to filter the library, and hiding them while browsing artists would
+// make the column feel like a different screen.
 //
 // The two sections are separated by rules precisely because they do different
 // things: one filters the track table, the other swaps the whole right side.
@@ -40,8 +40,12 @@ Rectangle {
     signal deletePlaylistRequested(int index, string name)
     /// Artists, albums and artist albums do not open a list in this rail: they
     /// open a tree in the wide column.  The argument is the GroupKind to show,
-    /// or -1 to go back to the plain track table (title, rating, folders).
+    /// or -1 to go back to the plain track table (title, rating).
     signal browseRequested(int kind)
+    /// Folders open their own view in the wide column, one level at a time.
+    /// Separate from browseRequested because it is not a GroupKind: it walks
+    /// the folder hierarchy instead of listing groups.
+    signal folderRequested()
 
     /// Fallback only: Main.qml binds this to the user's saved width, which the
     /// splitter at the right edge changes.  200 fits the longest category label
@@ -275,70 +279,6 @@ Rectangle {
                 }
             }
 
-            // The folder tree.  Children are fetched lazily by the model, so a
-            // node is only walked when it is expanded: pointing at a drive root
-            // would otherwise stat the whole drive before the first paint.
-            TreeView {
-                id: folderTree
-                anchors.fill: parent
-                clip: true
-                visible: nav.category === 0
-                boundsBehavior: Flickable.StopAtBounds
-                model: nav.category === 0 ? library.folders : null
-                // TreeView is a TableView underneath, which reuses rows from a
-                // pool rather than rebuilding a delegate per node; without this
-                // every expand/collapse throws its subtree away and allocates a
-                // new one.  TableView has no `cacheBuffer`, only `reuseItems`.
-                reuseItems: true
-                ScrollBar.vertical: ScrollBar {}
-
-                delegate: TreeViewDelegate {
-                    id: folderRow
-                    indentation: 14
-                    leftMargin: 4
-                    rightMargin: 8
-
-                    background: Rectangle {
-                        implicitHeight: nav.rowHeight
-                        color: folderRow.highlighted ? Theme.colorRowSelected : "transparent"
-                    }
-
-                    // Read-only view of the same tree the settings page edits.
-                    //
-                    // There is no checkbox here on purpose.  Which folders are
-                    // library folders is a configuration question, answered once
-                    // in 设置 → 曲库; offering the same tri-state control in the
-                    // browsing column would mean two places that write
-                    // library_folders, and a click meant as "show me this folder"
-                    // could silently drop the folder out of the library.  The
-                    // column only reads: expanding comes from the model, browsing
-                    // from a single click.
-                    contentItem: Text {
-                        Layout.fillWidth: true
-                        text: folderRow.model.display
-                        color: folderRow.model.checkState === 0
-                               ? Theme.colorTextTertiary
-                               : Theme.colorTextPrimary
-                        font.pixelSize: Theme.fontBody
-                        elide: Text.ElideRight
-                        verticalAlignment: Text.AlignVCenter
-                    }
-
-                    onClicked: library.showFolder(folderRow.model.path)
-                }
-
-                Label {
-                    anchors.centerIn: parent
-                    width: parent.width - 24
-                    visible: nav.category === 0 && !library.hasFolders
-                    text: "还没有添加曲库文件夹\n可在「设置」里添加"
-                    horizontalAlignment: Text.AlignHCenter
-                    wrapMode: Text.WordWrap
-                    color: Theme.colorTextTertiary
-                    font.pixelSize: Theme.fontSmall
-                }
-            }
-
             // The playlists the user built, shown as a drill-in exactly like
             // genres and years: the categories stay put, the back arrow returns
             // to them, and the list scrolls inside the region that already
@@ -521,7 +461,7 @@ Rectangle {
     }
 
     readonly property var categories: [
-        {name: "文件夹层次结构", glyph: "\u25A6"},
+        {name: "文件层次结构", glyph: "\u25A6"},
         {name: "标题", glyph: "T"},
         {name: "艺术家", glyph: "\u266A"},
         {name: "专辑", glyph: "\u25A3"},
@@ -570,13 +510,18 @@ Rectangle {
             nav.browseRequested(tree_kind)
             return
         }
+        // Folders are the same shape: the wide column becomes the folder
+        // browser, and the rail keeps the categories.  It used to drill in to a
+        // tree here, but that tree was a second, read-only copy of the folder
+        // configuration, and browsing a hierarchy in a 200 px column left the
+        // wide column showing a flat list of whatever was clicked.
+        if (index === 0) {
+            nav.folderRequested()
+            return
+        }
         nav.category = index
         const group_kind = nav.groupKindOf(index)
         if (group_kind >= 0) library.loadGroups(group_kind)
-        if (index === 0) {
-            nav.browseRequested(-1)
-            nav.pageSelected(0)
-        }
     }
 
     function groupPicked(index, groupId, name) {

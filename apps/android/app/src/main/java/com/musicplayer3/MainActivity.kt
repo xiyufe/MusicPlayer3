@@ -24,7 +24,7 @@ import com.musicplayer3.ui.theme.MusicPlayerTheme
  * The one activity of the app.
  *
  * A single activity hosting Compose is the shape the whole app is designed
- * around: navigation is a Compose concern (docs/ARCHITECTURE.md 9 puts the four
+ * around: navigation is a Compose concern (docs/Architecture.md 9 puts the four
  * destinations in a Material 3 NavigationBar), and a second activity would mean
  * a second copy of the audio engine's lifecycle to keep in sync.
  *

@@ -5,7 +5,7 @@
 //
 // This reads what is stored *in the file*.  It does not talk to the media
 // library, does not normalise names and does not decide whether two files are
-// the same recording -- all three are the scanner's job (docs/DATA_MODEL.md).
+// the same recording -- all three are the scanner's job (docs/DataModel.md).
 // Keeping the reader dumb is what lets it stay a five-hundred-line file.
 //
 // Cost, measured on the two real files in test_music/ (Release build, 20 runs

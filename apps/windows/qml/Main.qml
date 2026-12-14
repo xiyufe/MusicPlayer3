@@ -119,9 +119,9 @@ Window {
     property bool settingsVisible: false
 
     // What the library page itself shows: 0 = the track table, 1 = artists,
-    // 2 = albums, 3 = artist albums.  The rail picks this and the wide column
-    // swaps; the page number stays 0 the whole time, so switching between
-    // "artists" and "albums" never leaves the library.
+    // 2 = albums, 3 = artist albums, 4 = the folder hierarchy.  The rail picks
+    // this and the wide column swaps; the page number stays 0 the whole time, so
+    // switching between "artists" and "albums" never leaves the library.
     property int libraryView: 0
 
     // Width of the navigation rail.  Not a constant on the control itself: it
@@ -170,6 +170,10 @@ Window {
             // only the kind of library view changes.
             window.currentPage = 0
             window.libraryView = kind + 1
+        }
+        onFolderRequested: {
+            window.currentPage = 0
+            window.libraryView = 4
         }
     }
 
@@ -258,7 +262,12 @@ Window {
             StackLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                currentIndex: window.libraryView === 0 ? 0 : 1
+                // 0 = table, 1 = one of the three trees, 2 = the folder
+                // hierarchy.  The trees share one instance (see above); the
+                // folder view is a third slot rather than a fourth kind because
+                // it walks levels instead of listing groups.
+                currentIndex: window.libraryView === 0 ? 0
+                              : (window.libraryView === 4 ? 2 : 1)
 
                 TrackTable {
                     id: trackTable
@@ -267,7 +276,9 @@ Window {
                     }
                 }
 
-                GroupTree { kind: Math.max(0, window.libraryView - 1) }
+                GroupTree { kind: Math.min(2, Math.max(0, window.libraryView - 1)) }
+
+                FolderHierarchy {}
             }
 
             // 1: playlists.  No title row of its own: the rail lists the

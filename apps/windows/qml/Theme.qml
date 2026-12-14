@@ -3,7 +3,7 @@
 //
 // Design tokens for the Windows front end.
 //
-// The visual spec (docs/ARCHITECTURE.md 9) says both front ends translate one
+// The visual spec (docs/Architecture.md 9) says both front ends translate one
 // shared spec rather than inventing their own: Android uses Material 3, Windows
 // uses Qt Material in the Dense variant.  This file is the Windows half of that
 // translation -- a single place to name the colours, the spacing ladder, the
@@ -19,8 +19,8 @@
 //    (error/onError, onAccent): those are fixed values by definition, not
 //    omissions, and are the only literal hex below.  Success, warning and info
 //    have no Material 3 role, so they are palette steps.
-// 2. Only tokens that something uses, or that the next screen (T-C15 tree and
-//    table) is specified to use.  A token set that guesses at future needs
+// 2. Only tokens that something uses, or that the next screen (the settings
+//    page's tree and table) is specified to use.  A token set that guesses at future needs
 //    becomes a second, unenforced spec.
 //
 // Two further points are recorded here because they are memory/behaviour bugs,
@@ -44,7 +44,7 @@ import QtQuick.Controls.Material
 QtObject {
     // ---- accent ---------------------------------------------------------
     // The seed of the shared design language.  Writable: Android derives it
-    // from the wallpaper when ui.dynamic_color is on (docs/ARCHITECTURE.md 9
+    // from the wallpaper when ui.dynamic_color is on (docs/Architecture.md 9
     // item 3, off by default), and this side would receive it the same way.
     // Every accent-derived token below is a binding, so assigning seed moves
     // all of them at once.
@@ -78,7 +78,7 @@ QtObject {
 
     // Modal scrim.  Qt Material already dims overlays through
     // Material.backgroundDimColor; this token is for overlays drawn by hand
-    // (the tree/table popups of T-C15).
+    // (the tree/table popups of the settings page).
     readonly property color colorScrim: Qt.rgba(0, 0, 0, 0.45)
 
     // ---- borders --------------------------------------------------------
@@ -138,8 +138,8 @@ QtObject {
 
     // ---- elevation ------------------------------------------------------
     // Layer indices for Material.elevation.  Qt already fixes these values
-    // (button 2/8, menu 4, dialog 6, drawer 1); naming them keeps the T-C15
-    // popups on the same scale.  The shadow geometry itself (blur, spread) is
+    // (button 2/8, menu 4, dialog 6, drawer 1); naming them keeps the settings
+    // page popups on the same scale.  The shadow geometry itself (blur, spread) is
     // not exposed by the style, so it cannot be tokenised.
     readonly property int elevationFlat: 0
     readonly property int elevationRaised: 2
@@ -188,7 +188,7 @@ QtObject {
     // from the token source we borrowed the ladder from -- (size + 8) / size --
     // which gives 1.62 at 13 px and 1.53 at 15 px.  Nothing applies it yet:
     // the current screens have no multi-line body text outside the two dialogs,
-    // and changing those would move pixels.  T-C15's descriptions use it.
+    // and changing those would move pixels.  The settings page's descriptions use it.
     function lineHeightFor(pixelSize) {
         return pixelSize > 0 ? (pixelSize + 8) / pixelSize : 1;
     }

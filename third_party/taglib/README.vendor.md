@@ -51,11 +51,11 @@ only. Five things are easy to get wrong:
 `libtag.a` is 34.5 MB unstripped for arm64, and `libmp3jni.so` grew from about
 20 MB to 37.4 MB (debug, unstripped). That is a deliberate trade: identical
 behaviour on both platforms is worth more than the size, and release builds
-strip most of it (docs/DEPENDENCIES.md section 6).
+strip most of it (docs/Dependencise.md section 3).
 
 ## Licence
 
 TagLib is dual-licensed LGPL-2.1 / MPL-2.0; this project takes the LGPL branch
-(docs/DEPENDENCIES.md section 5). utf8cpp is Boost Software License 1.0, which
+(docs/Dependencise.md section 4). utf8cpp is Boost Software License 1.0, which
 is compatible. Both licence files are kept: `COPYING.LGPL`, `COPYING.MPL`, and
 `3rdparty/utfcpp/LICENSE`.

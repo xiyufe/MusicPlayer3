@@ -27,7 +27,7 @@ namespace {
 
 using detail::Stmt;
 
-/// The queue half of docs/DATA_MODEL.md 2.9.
+/// The queue half of docs/DataModel.md 2.9.
 ///
 /// One deliberate column that the data model does not have: `play_queue.uid`.
 /// The model gives the table a rowid, which is enough when rows are inserted and
@@ -308,7 +308,7 @@ Status PlayQueueStore::load(std::vector<QueueEntry>& out,
     }
     if (rc != SQLITE_DONE) return detail::db_error(impl_->db, "load queue");
 
-    // Tags come from the library, never from the queue (docs/DATA_MODEL.md
+    // Tags come from the library, never from the queue (docs/DataModel.md
     // 2.7.1).  An entry saved before the library existed has no track_id: that is
     // what the registration below is for.
     for (QueueEntry& entry : out) {

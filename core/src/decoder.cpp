@@ -31,7 +31,7 @@ namespace {
 /// the file dialog and the library scanner cannot disagree with the backend.
 /// `dff` (DSDIFF) is deliberately absent: FFmpeg 9.1 has no DSDIFF demuxer
 /// (only `dsf`), so listing it would be a promise the backend cannot keep.  It
-/// is recorded in docs/TODOLIST.md under "未定" instead of being half-supported.
+/// is recorded in docs/Todolist.md under "未定" instead of being half-supported.
 constexpr std::array<std::string_view, 20> kKnownExtensions = {
     "mp3", "flac", "ogg", "oga", "opus", "m4a", "mp4", "aac", "wav", "aiff",
     "aif", "ape", "wv", "wma", "dsf", "mka", "m4b", "caf", "w64", "tta",

@@ -74,7 +74,7 @@ if(ANDROID AND EXISTS ${MP3_SQLITE_DIR}/sqlite3.c)
     # SQLite build would omit is already absent here: FTS3/4/5, RTREE, JSON and
     # GEOPOLY are opt-in via SQLITE_ENABLE_*, and none are enabled.  There is
     # nothing to turn off for the schema this project uses -- tracks_search is a
-    # plain table, not an FTS5 index (docs/ARCHITECTURE.md section 8).
+    # plain table, not an FTS5 index (docs/Architecture.md section 8).
     #
     # SQLITE_OMIT_VIRTUALTABLE is deliberately not set even though nothing here
     # creates a virtual table.  It implies SQLITE_OMIT_ALTERTABLE, which removes
@@ -302,8 +302,8 @@ endif()
 # Both front ends link the same parser, so a file's tags cannot mean one thing on
 # Windows and another on Android.  Windows takes it from pkg-config (MSYS2 ships
 # 2.3.2).  Android cannot: the NDK has no TagLib and no pkg-config, and reading
-# tags through FFmpeg's AVDictionary cannot write them back, which T-B07 (editing
-# tags) will need.  So the source is vendored under third_party/taglib/ and
+# tags through FFmpeg's AVDictionary cannot write them back, which tag editing
+# (T-C11) will need.  So the source is vendored under third_party/taglib/ and
 # compiled in for Android only.
 set(MP3_TAGLIB_DIR ${MP3_REPO_ROOT}/third_party/taglib)
 

@@ -5,7 +5,7 @@
 //
 // A fingerprint answers "is this the same recording", independent of where the
 // file sits, when it was copied, and what tags were written into it.  The
-// recipe is in docs/DATA_MODEL.md section 4:
+// recipe is in docs/DataModel.md section 4:
 //
 //   fingerprint = SHA-256( audio_length (8 bytes, little endian)
 //                        | first 256 KiB of the audio payload

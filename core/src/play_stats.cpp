@@ -191,7 +191,7 @@ Status PlayStatsStore::open(const std::string& db_path)
     }
 
     // The calendar view needs a real time-zone conversion in SQL; a fixed offset
-    // is wrong for every zone with daylight saving (docs/DATA_MODEL.md 2.15.1).
+    // is wrong for every zone with daylight saving (docs/DataModel.md 2.15.1).
     if (sqlite3_create_function_v2(db, "local_day", 1,
                                    SQLITE_UTF8 | SQLITE_DETERMINISTIC, nullptr,
                                    &local_day_func, nullptr, nullptr, nullptr) != SQLITE_OK) {
@@ -257,7 +257,7 @@ Status PlayStatsStore::record_play(const PlayRecord& record, int threshold_perce
                           : threshold_percent > 100 ? 100
                                                     : threshold_percent;
 
-    // The decision is frozen here (docs/DATA_MODEL.md 2.10): a later settings
+    // The decision is frozen here (docs/DataModel.md 2.10): a later settings
     // change must not rewrite history, and two devices with different settings
     // must not disagree about the same merged row.
     const bool counted =
@@ -535,7 +535,7 @@ Status PlayStatsStore::delete_history_entry(const std::string& uid)
     if (uid.empty()) return make_error(ErrorCode::InvalidArgument, "uid is empty");
 
     // Local only, by design: totals were accumulated when the play happened, so
-    // removing the evidence must not move the numbers (docs/DATA_MODEL.md 2.15).
+    // removing the evidence must not move the numbers (docs/DataModel.md 2.15).
     detail::Stmt st(impl_->db, "DELETE FROM play_history WHERE uid = ?1");
     if (!st.ok()) return detail::db_error(impl_->db, "prepare history delete");
     st.bind_text(1, uid);

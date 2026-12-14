@@ -3,7 +3,7 @@
 //
 // PlayQueueStore: the play queue, saved between runs.
 //
-// The queue is device-local and never synchronised (docs/DATA_MODEL.md 2.9:
+// The queue is device-local and never synchronised (docs/DataModel.md 2.9:
 // two devices are in different places in different songs, so merging the two
 // queues only ever produces a queue neither user asked for).  That single fact
 // decides the whole design here:
@@ -19,7 +19,7 @@
 //     while nothing reads it.
 //   * `play_queue.track_id` points at the media library, and the only thing in
 //     the side table is the path.  Tags live in the library and nowhere else
-//     (docs/DATA_MODEL.md 2.7.1): storing a copy here is how the same song ends
+//     (docs/DataModel.md 2.7.1): storing a copy here is how the same song ends
 //     up with two different album names on the queue page and the playlist page.
 //     `track_id` is nullable, like `playlist_items.track_id`: an entry whose file
 //     has since been moved or deleted stays in the queue, with no library row to
@@ -93,7 +93,7 @@ public:
     /// Fill in `entry.track_id` and the display fields from the library.
     ///
     /// This is how a caller builds an entry without ever reading a tag itself:
-    /// the library is the only place tags live (docs/DATA_MODEL.md 2.7.1), so a
+    /// the library is the only place tags live (docs/DataModel.md 2.7.1), so a
     /// caller that read the file directly would be the second source of truth the
     /// data model exists to avoid.  `entry.path` must already be absolute.
     ///
